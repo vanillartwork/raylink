@@ -276,8 +276,10 @@ Xray-core specific escape hatches:
 |---|---|---|
 | `XRAY_DOWNLOAD_URL` | _(empty)_ | Direct `Xray-linux-<arch>.zip` URL; **skips the GitHub API entirely** |
 | `XRAY_REPO` | `XTLS/Xray-core` | GitHub `owner/repo` for Xray |
-| `XRAY_API_URL` | `https://api.github.com/repos/${XRAY_REPO}/releases/latest` | Release metadata URL |
+| `XRAY_VERSION` | _(latest)_ | Release tag to install / update to, e.g. `v26.1.18` |
+| `XRAY_API_URL` | `https://api.github.com/repos/${XRAY_REPO}/releases/latest` (or `/tags/${XRAY_VERSION}`) | Release metadata URL |
 | `XRAY_URL_PREFIX` | `${GITHUB_URL_PREFIX}` | Proxy prefix for the Xray API and asset URLs |
+| `XRAY_FORCE_UPDATE` | `false` | `update-xray`: reinstall even if the version is unchanged |
 
 Examples (GitHub slow/blocked):
 
@@ -287,3 +289,21 @@ curl -fsSL .../install.sh | sudo env XRAY_DOWNLOAD_URL='https://example.com/Xray
 ```
 
 TLS verification is always on — RayLink never uses `curl -k`.
+
+## Updating Xray-core
+
+Installing or re-running a node never replaces an existing Xray binary. Update
+it explicitly:
+
+```bash
+sudo raylink update-xray                          # latest release
+sudo env XRAY_VERSION=v26.1.18 raylink update-xray  # a specific release (also for downgrades)
+```
+
+The command downloads the release (the escape hatches above apply), checks
+every installed RayLink config with the **new** binary (`xray run -test`), and
+only then swaps the binary and restarts the running exit/relay services. If a
+service fails to come back up, the previous binary is restored and the
+services are restarted on it automatically. The previous binary is also kept
+at `/usr/local/bin/xray.previous`. `sudo raylink doctor` shows the installed
+version.

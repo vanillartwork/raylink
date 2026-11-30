@@ -1,5 +1,103 @@
 #!/usr/bin/env bash
-# Xray-core installation, service identity, systemd unit, and server config.
+# Xray-core installation, updates, service identity, systemd unit, and config.
+
+# Download an Xray release into DEST and print the path of the extracted
+# binary. Release: XRAY_VERSION (e.g. v26.1.18) or the latest one.
+# Escape hatches: XRAY_DOWNLOAD_URL (direct zip, skips the GitHub API) and
+# XRAY_URL_PREFIX / GITHUB_URL_PREFIX (proxy for the API and asset URLs).
+# All messages go to stderr; stdout carries only the binary path.
+_download_xray_release() {
+  local dest="$1"
+  local arch xray_arch download_url found_bin
+  local xray_repo xray_api_url xray_url_prefix api_url
+  arch="$(uname -m)"
+  case "${arch}" in
+    x86_64|amd64)  xray_arch="64" ;;
+    aarch64|arm64) xray_arch="arm64-v8a" ;;
+    armv7l|armv7)  xray_arch="arm32-v7a" ;;
+    *)
+      echo "Unsupported architecture: ${arch}" >&2
+      return 1
+      ;;
+  esac
+
+  xray_repo="${XRAY_REPO:-XTLS/Xray-core}"
+  if [ -n "${XRAY_VERSION:-}" ]; then
+    xray_api_url="${XRAY_API_URL:-https://api.github.com/repos/${xray_repo}/releases/tags/${XRAY_VERSION}}"
+  else
+    xray_api_url="${XRAY_API_URL:-https://api.github.com/repos/${xray_repo}/releases/latest}"
+  fi
+  xray_url_prefix="${XRAY_URL_PREFIX:-${GITHUB_URL_PREFIX:-}}"
+
+  if [ -n "${XRAY_DOWNLOAD_URL:-}" ]; then
+    download_url="${XRAY_DOWNLOAD_URL}"
+  else
+    # Fetch release metadata to a file (easier to inspect than a shell variable
+    # when GitHub returns an HTML error page or a rate-limit response).
+    api_url="$(apply_url_prefix "${xray_url_prefix}" "${xray_api_url}")"
+    if ! fetch_file "${api_url}" "${dest}/release.json" >&2; then
+      echo "Failed to fetch Xray release metadata from: ${api_url}" >&2
+      echo "GitHub may be slow, blocked, or rate-limiting (or XRAY_VERSION does not exist). Retry with one of:" >&2
+      echo "  XRAY_DOWNLOAD_URL=https://.../Xray-linux-${xray_arch}.zip   (skip the GitHub API)" >&2
+      echo "  GITHUB_URL_PREFIX=https://your-proxy/                        (proxy GitHub)" >&2
+      return 1
+    fi
+    if command -v jq >/dev/null 2>&1; then
+      download_url="$(jq -r ".assets[] | select(.name | test(\"Xray-linux-${xray_arch}\\\\.zip\")) | .browser_download_url" "${dest}/release.json" | head -n 1)"
+      [ "${download_url}" = "null" ] && download_url=""
+    else
+      download_url="$(grep -oE "https://[^\"]+Xray-linux-${xray_arch}\.zip" "${dest}/release.json" | head -n 1)"
+    fi
+
+    if [ -z "${download_url}" ]; then
+      echo "Failed to find an Xray download URL for linux-${xray_arch} in the release metadata." >&2
+      echo "Set XRAY_DOWNLOAD_URL to a direct Xray-linux-${xray_arch}.zip URL to bypass the API." >&2
+      return 1
+    fi
+    download_url="$(apply_url_prefix "${xray_url_prefix}" "${download_url}")"
+  fi
+
+  if ! fetch_file "${download_url}" "${dest}/xray.zip" >&2; then
+    echo "Failed to download Xray from: ${download_url}" >&2
+    echo "Retry with XRAY_DOWNLOAD_URL=<direct zip url> or GITHUB_URL_PREFIX=<proxy prefix>." >&2
+    return 1
+  fi
+
+  # Integrity check: a proxy/error page saved as xray.zip would fail here.
+  if ! unzip -t "${dest}/xray.zip" >/dev/null 2>&1; then
+    echo "Downloaded Xray archive failed its integrity check (corrupt, or not a zip): ${download_url}" >&2
+    echo "This often means a proxy or error page was downloaded instead of the zip." >&2
+    echo "Try a different XRAY_DOWNLOAD_URL or GITHUB_URL_PREFIX." >&2
+    return 1
+  fi
+  unzip -o "${dest}/xray.zip" -d "${dest}/xray" >/dev/null
+
+  found_bin="$(find "${dest}/xray" -maxdepth 2 -type f -name xray | head -n 1)"
+  if [ -z "${found_bin}" ]; then
+    echo "Failed to find xray binary after extraction." >&2
+    return 1
+  fi
+  chmod 755 "${found_bin}"
+  printf '%s\n' "${found_bin}"
+}
+
+# Install the geo data files shipped next to a downloaded binary.
+_install_xray_geodata() {
+  local src_dir
+  src_dir="$(dirname "$1")"
+  mkdir -p "${XRAY_SHARE_DIR}"
+  if [ -f "${src_dir}/geoip.dat" ]; then
+    install -m 644 "${src_dir}/geoip.dat" "${XRAY_SHARE_DIR}/geoip.dat"
+  fi
+  if [ -f "${src_dir}/geosite.dat" ]; then
+    install -m 644 "${src_dir}/geosite.dat" "${XRAY_SHARE_DIR}/geosite.dat"
+  fi
+}
+
+# Print the version number of an Xray binary (e.g. 26.1.18), or nothing.
+xray_binary_version() {
+  "${1:-${XRAY_BIN}}" version 2>/dev/null | awk 'NR==1 {print $2}' || true
+}
 
 install_xray() {
   if [ -x "${XRAY_BIN}" ]; then
@@ -7,111 +105,143 @@ install_xray() {
     return 0
   fi
 
-  echo "Installing Xray-core from GitHub latest release..."
-
-  local arch xray_arch tmp_dir download_url found_bin prev_exit_trap_action
-  local xray_repo xray_api_url xray_url_prefix xray_download_url api_url
-  arch="$(uname -m)"
-  case "${arch}" in
-    x86_64|amd64)
-      xray_arch="64"
-      ;;
-    aarch64|arm64)
-      xray_arch="arm64-v8a"
-      ;;
-    armv7l|armv7)
-      xray_arch="arm32-v7a"
-      ;;
-    *)
-      echo "Unsupported architecture: ${arch}"
-      exit 1
-      ;;
-  esac
-
-  # Download configuration. XRAY_DOWNLOAD_URL is the main escape hatch: a direct
-  # zip URL that skips the GitHub API entirely. XRAY_URL_PREFIX (falling back to
-  # GITHUB_URL_PREFIX) proxies the API and asset URLs.
-  xray_repo="${XRAY_REPO:-XTLS/Xray-core}"
-  xray_api_url="${XRAY_API_URL:-https://api.github.com/repos/${xray_repo}/releases/latest}"
-  xray_url_prefix="${XRAY_URL_PREFIX:-${GITHUB_URL_PREFIX:-}}"
-  xray_download_url="${XRAY_DOWNLOAD_URL:-}"
-
-  # Preserve any existing EXIT trap. Do not use eval on the full trap -p output.
-  prev_exit_trap_action="$(trap -p EXIT | sed "s/^trap -- '//;s/' EXIT$//" || true)"
+  echo "Installing Xray-core from GitHub (${XRAY_VERSION:-latest release})..."
+  local tmp_dir found_bin
   tmp_dir="$(mktemp -d)"
-  trap 'rm -rf "${tmp_dir:-}"' EXIT
-  cd "${tmp_dir}"
-
-  if [ -n "${xray_download_url}" ]; then
-    download_url="${xray_download_url}"
-  else
-    # Fetch release metadata to a file (easier to inspect than a shell variable
-    # when GitHub returns an HTML error page or a rate-limit response).
-    api_url="$(apply_url_prefix "${xray_url_prefix}" "${xray_api_url}")"
-    if ! fetch_file "${api_url}" release.json; then
-      echo "Failed to fetch Xray release metadata from: ${api_url}" >&2
-      echo "GitHub may be slow, blocked, or rate-limiting. Retry with one of:" >&2
-      echo "  XRAY_DOWNLOAD_URL=https://.../Xray-linux-${xray_arch}.zip   (skip the GitHub API)" >&2
-      echo "  GITHUB_URL_PREFIX=https://your-proxy/                        (proxy GitHub)" >&2
-      exit 1
-    fi
-    if command -v jq >/dev/null 2>&1; then
-      download_url="$(jq -r ".assets[] | select(.name | test(\"Xray-linux-${xray_arch}\\\\.zip\")) | .browser_download_url" release.json | head -n 1)"
-      [ "${download_url}" = "null" ] && download_url=""
-    else
-      download_url="$(grep -oE "https://[^\"]+Xray-linux-${xray_arch}\.zip" release.json | head -n 1)"
-    fi
-
-    if [ -z "${download_url}" ]; then
-      echo "Failed to find an Xray download URL for linux-${xray_arch} in the release metadata." >&2
-      echo "Set XRAY_DOWNLOAD_URL to a direct Xray-linux-${xray_arch}.zip URL to bypass the API." >&2
-      exit 1
-    fi
-    download_url="$(apply_url_prefix "${xray_url_prefix}" "${download_url}")"
-  fi
-
-  if ! fetch_file "${download_url}" xray.zip; then
-    echo "Failed to download Xray from: ${download_url}" >&2
-    echo "Retry with XRAY_DOWNLOAD_URL=<direct zip url> or GITHUB_URL_PREFIX=<proxy prefix>." >&2
+  if ! found_bin="$(_download_xray_release "${tmp_dir}")"; then
+    rm -rf "${tmp_dir}"
     exit 1
   fi
-
-  # Integrity check: a proxy/error page saved as xray.zip would fail here.
-  if ! unzip -t xray.zip >/dev/null 2>&1; then
-    echo "Downloaded Xray archive failed its integrity check (corrupt, or not a zip): ${download_url}" >&2
-    echo "This often means a proxy or error page was downloaded instead of the zip." >&2
-    echo "Try a different XRAY_DOWNLOAD_URL or GITHUB_URL_PREFIX." >&2
-    exit 1
-  fi
-  unzip -o xray.zip >/dev/null
-
-  found_bin="$(find . -maxdepth 2 -type f -name xray | head -n 1)"
-  if [ -z "${found_bin}" ]; then
-    echo "Failed to find xray binary after extraction."
-    exit 1
-  fi
-
   install -m 755 "${found_bin}" "${XRAY_BIN}"
-
-  mkdir -p "${XRAY_SHARE_DIR}"
-  if [ -f geoip.dat ]; then
-    install -m 644 geoip.dat "${XRAY_SHARE_DIR}/geoip.dat"
-  fi
-  if [ -f geosite.dat ]; then
-    install -m 644 geosite.dat "${XRAY_SHARE_DIR}/geosite.dat"
-  fi
-
-  cd /
+  _install_xray_geodata "${found_bin}"
   rm -rf "${tmp_dir}"
-  tmp_dir=""
-
-  if [ -n "${prev_exit_trap_action}" ]; then
-    trap "${prev_exit_trap_action}" EXIT
-  else
-    trap - EXIT
-  fi
 
   "${XRAY_BIN}" version || true
+}
+
+# Installed RayLink nodes that run the shared Xray binary, one per line as
+# "SERVICE|CONFIG". Reads each role's saved settings, falling back to the
+# role defaults (the same locations detect_installed_role looks at).
+_raylink_xray_targets() {
+  local role env_file marker svc cfg
+  for role in exit relay; do
+    env_file="/etc/raylink-${role}-healthcheck.env"
+    if [ "${role}" = exit ]; then
+      marker=/opt/cloud-xray-exit/reality.env
+      svc=xray.service
+      cfg=/usr/local/etc/xray/config.json
+    else
+      marker=/opt/cloud-xray-relay/reality.env
+      svc=raylink-relay.service
+      cfg=/usr/local/etc/raylink/relay-xray/config.json
+    fi
+    [ -f "${env_file}" ] || [ -f "${marker}" ] || continue
+    if [ -f "${env_file}" ]; then
+      svc="$(load_kv_file_var "${env_file}" XRAY_SERVICE)" || true
+      cfg="$(load_kv_file_var "${env_file}" XRAY_CONFIG)" || true
+    fi
+    [ -n "${svc}" ] && [ -n "${cfg}" ] && printf '%s|%s\n' "${svc}" "${cfg}"
+  done
+  return 0
+}
+
+# `raylink update-xray`: replace the Xray binary with the latest release (or
+# XRAY_VERSION), but only after the new binary accepts every installed
+# config. Running services are restarted; if any fails to come back, the
+# previous binary is restored automatically.
+update_xray() {
+  require_root
+  : "${XRAY_BIN:=/usr/local/bin/xray}"
+  : "${XRAY_SHARE_DIR:=/usr/local/share/xray}"
+
+  if [ ! -x "${XRAY_BIN}" ]; then
+    echo "Error: Xray is not installed at ${XRAY_BIN}. Install a node first, e.g.: sudo raylink exit" >&2
+    exit 1
+  fi
+
+  local old_ver new_ver tmp_dir new_bin line svc cfg failed=""
+  local -a targets=() restart=()
+  old_ver="$(xray_binary_version "${XRAY_BIN}")"
+  echo "Current Xray: ${old_ver:-unknown}"
+  echo "Downloading Xray (${XRAY_VERSION:-latest release})..."
+
+  tmp_dir="$(mktemp -d)"
+  if ! new_bin="$(_download_xray_release "${tmp_dir}")"; then
+    rm -rf "${tmp_dir}"
+    exit 1
+  fi
+  new_ver="$(xray_binary_version "${new_bin}")"
+  if [ -z "${new_ver}" ]; then
+    rm -rf "${tmp_dir}"
+    echo "Error: the downloaded Xray binary does not run on this system." >&2
+    exit 1
+  fi
+
+  if [ "${new_ver}" = "${old_ver}" ] && ! is_true "${XRAY_FORCE_UPDATE:-false}"; then
+    rm -rf "${tmp_dir}"
+    echo "Xray ${old_ver} is already the requested version; nothing to do."
+    echo "(Set XRAY_FORCE_UPDATE=true to reinstall it anyway.)"
+    return 0
+  fi
+
+  while IFS= read -r line; do
+    [ -n "${line}" ] && targets+=("${line}")
+  done < <(_raylink_xray_targets)
+
+  # Nothing changes unless the new binary accepts every installed config.
+  for line in "${targets[@]}"; do
+    cfg="${line#*|}"
+    [ -f "${cfg}" ] || continue
+    if ! "${new_bin}" run -test -config "${cfg}" >/dev/null 2>&1; then
+      echo "Error: Xray ${new_ver} rejects ${cfg}; keeping ${old_ver}." >&2
+      "${new_bin}" run -test -config "${cfg}" >&2 || true
+      rm -rf "${tmp_dir}"
+      exit 1
+    fi
+    echo "Config check passed with Xray ${new_ver}: ${cfg}"
+  done
+
+  for line in "${targets[@]}"; do
+    svc="${line%%|*}"
+    if systemctl is-active --quiet "${svc}"; then
+      restart+=("${svc}")
+    fi
+  done
+
+  # Swap by rename: a running executable cannot be overwritten in place.
+  cp -p "${XRAY_BIN}" "${XRAY_BIN}.previous"
+  install -m 755 "${new_bin}" "${XRAY_BIN}.new"
+  mv -f "${XRAY_BIN}.new" "${XRAY_BIN}"
+  _install_xray_geodata "${new_bin}"
+  rm -rf "${tmp_dir}"
+
+  for svc in "${restart[@]}"; do
+    systemctl restart "${svc}" || true
+  done
+  [ "${#restart[@]}" -gt 0 ] && sleep 2
+  for svc in "${restart[@]}"; do
+    systemctl is-active --quiet "${svc}" || failed="${failed} ${svc}"
+  done
+
+  if [ -n "${failed}" ]; then
+    echo "Error: service(s) failed to start with Xray ${new_ver}:${failed}" >&2
+    echo "Rolling back to Xray ${old_ver}..." >&2
+    cp -p "${XRAY_BIN}.previous" "${XRAY_BIN}.new"
+    mv -f "${XRAY_BIN}.new" "${XRAY_BIN}"
+    for svc in "${restart[@]}"; do
+      systemctl restart "${svc}" || true
+    done
+    for svc in ${failed}; do
+      journalctl -u "${svc}" -n 30 --no-pager >&2 || true
+    done
+    exit 1
+  fi
+
+  echo "Xray updated: ${old_ver:-unknown} -> ${new_ver}"
+  if [ "${#restart[@]}" -gt 0 ]; then
+    echo "Restarted: ${restart[*]}"
+  fi
+  echo "Previous binary kept at ${XRAY_BIN}.previous"
 }
 
 ensure_xray_service_identity() {

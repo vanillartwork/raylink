@@ -190,6 +190,7 @@ prepare_subscription_tls() {
     "server {" \
     "    ${acme_listen}" \
     "    server_name ${server_name};" \
+    "    server_tokens off;" \
     "    access_log off;" \
     "" \
     "    location ^~ /.well-known/acme-challenge/ {" \

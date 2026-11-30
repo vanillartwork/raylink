@@ -17,6 +17,8 @@ map $http_user_agent $${SUB_LIMIT_ZONE}_format {
 ${NGINX_ACME_BLOCK}server {
     ${NGINX_LISTEN_DIRECTIVE}
 ${NGINX_TLS_BLOCK}    server_name _;
+    # Do not advertise the nginx version in headers and error pages.
+    server_tokens off;
 
     root ${SUB_ROOT};
     autoindex off;

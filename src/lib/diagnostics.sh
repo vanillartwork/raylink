@@ -91,7 +91,7 @@ run_doctor() {
   DR_FAIL=0
 
   # Xray binary + service
-  if [ -x "${XRAY_BIN}" ]; then _ok "Xray installed (${XRAY_BIN})"
+  if [ -x "${XRAY_BIN}" ]; then _ok "Xray $(xray_binary_version "${XRAY_BIN}") installed (${XRAY_BIN}; update: sudo raylink update-xray)"
   else _fail "Xray binary missing at ${XRAY_BIN}"; _fix "sudo raylink ${RAYLINK_COMMAND}"; fi
 
   if systemctl is-active --quiet "${XRAY_SERVICE}"; then _ok "Xray service active (${XRAY_SERVICE})"

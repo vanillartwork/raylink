@@ -95,7 +95,8 @@ if command -v envsubst >/dev/null 2>&1 && [ -n "${PYTHON}" ]; then
     ENABLE_SUBSCRIPTION=true SUB_TLS=off
     prepare_subscription_tls && render_nginx_site \
       && grep -q 'binary_remote_addr' "${tmp}" && no_leftovers "${tmp}" \
-      && [ "$(grep -c '^server {' "${tmp}")" -eq 1 ] && ! grep -q 'ssl' "${tmp}"
+      && [ "$(grep -c '^server {' "${tmp}")" -eq 1 ] && ! grep -q 'ssl' "${tmp}" \
+      && [ "$(grep -c "server_tokens off;" "${tmp}")" -eq 1 ]
     report $? "nginx site (plain HTTP) renders and keeps nginx \$variables"
 
     tls_tmp="$(mktemp -d)"
@@ -110,7 +111,8 @@ if command -v envsubst >/dev/null 2>&1 && [ -n "${PYTHON}" ]; then
         && grep -q 'ssl_certificate_key' "${tmp}" \
         && grep -qF "${want}" "${tmp}" \
         && grep -q 'acme-challenge' "${tmp}" \
-        && [ "$(grep -c '^server {' "${tmp}")" -eq 2 ]
+        && [ "$(grep -c '^server {' "${tmp}")" -eq 2 ] \
+        && [ "$(grep -c "server_tokens off;" "${tmp}")" -eq 2 ]
       report $? "nginx site (HTTPS, IPv${fam}) renders ACME + TLS blocks"
     done
     openssl x509 -noout -in "${tls_tmp}/tls/fullchain.pem" >/dev/null 2>&1

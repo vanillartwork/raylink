@@ -47,6 +47,10 @@ Commands:
                       timer, config drift, Reality self-test.
   info                Show the installed node's details (secrets hidden;
                       pass --show-secrets to reveal).
+  update-xray         Update Xray-core to the latest release (or
+                      XRAY_VERSION=vX.Y.Z). Installed configs are tested
+                      with the new binary first; services are restarted
+                      and rolled back automatically if they fail.
   version             Print the RayLink version.
   help                Show this help.
 
@@ -85,6 +89,13 @@ case "${RAYLINK_COMMAND}" in
     # shellcheck source=/dev/null
     . "${RAYLINK_COMMANDS}/${_role}.sh"
     "${_role}_main" "${_diag}" "$@"
+    ;;
+  update-xray)
+    if [ "$#" -gt 0 ]; then
+      echo "update-xray takes no arguments; pin a release with: sudo env XRAY_VERSION=vX.Y.Z raylink update-xray" >&2
+      exit 1
+    fi
+    update_xray
     ;;
   version|--version|-v)
     printf '%s\n' "${RAYLINK_VERSION}"

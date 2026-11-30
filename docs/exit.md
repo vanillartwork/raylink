@@ -33,6 +33,8 @@ sudo raylink exit                 # re-run / update (safe, reuses saved state)
 sudo raylink exit --health-check  # lightweight health check
 sudo raylink doctor               # read-only diagnostics (services, ports, drift, self-test)
 sudo raylink info                 # node summary (secrets hidden; add --show-secrets)
+sudo raylink update-xray          # update Xray-core (tested first, auto rollback)
+sudo raylink exit --renew-cert    # renew the HTTPS subscription certificate now
 sudo raylink version
 ```
 
