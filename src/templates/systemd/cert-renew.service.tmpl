@@ -1,0 +1,12 @@
+[Unit]
+Description=RayLink ${NODE_ROLE} subscription certificate renewal
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment="INSTALL_DIR=${INSTALL_DIR}"
+Environment="ACME_HOME=${ACME_HOME}"
+Environment="SUB_TLS_DIR=${SUB_TLS_DIR}"
+Environment="SUB_ENV_FILE=${SUB_ENV_FILE}"
+ExecStart=${CERT_RENEW_EXEC}

@@ -18,7 +18,7 @@ export RAYLINK_COMMANDS="${RAYLINK_ROOT}/commands"
 RAYLINK_VERSION="$(cat "${RAYLINK_ROOT}/VERSION" 2>/dev/null || echo "dev")"
 
 # Source shared library modules (order matters: common first).
-for _mod in common dns xray reality subscription client_outputs healthcheck upstream diagnostics; do
+for _mod in common dns xray reality subscription subscription_tls client_outputs healthcheck upstream diagnostics; do
   # shellcheck source=/dev/null
   . "${RAYLINK_LIB}/${_mod}.sh"
 done
@@ -35,6 +35,8 @@ Commands:
   exit                Install / update an exit (entry) Reality node.
                       Options:
                         --health-check   Run the lightweight health check only.
+                        --renew-cert     Renew the HTTPS subscription
+                                         certificate now (SUB_TLS=acme).
   relay               Install / update a relay node that forwards client
                       traffic to an upstream exit node.
                       Requires upstream params (UPSTREAM_VLESS_URI,

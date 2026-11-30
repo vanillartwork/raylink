@@ -123,6 +123,9 @@ run_full_install() {
   echo ""
   if is_true "${ENABLE_SUBSCRIPTION}"; then
     echo "Important: allow inbound TCP ${PORT} and ${SUB_PORT} in your cloud firewall/security group."
+    if sub_tls_enabled; then
+      echo "HTTPS subscription: also keep inbound TCP 80 open to everyone (certificate validation and renewal)."
+    fi
   else
     echo "Important: allow inbound TCP ${PORT} in your cloud firewall/security group."
   fi
@@ -135,12 +138,15 @@ exit_main() {
   ENABLE_SUBSCRIPTION_WAS_SET="${ENABLE_SUBSCRIPTION+x}"
   LISTEN_ADDRESS_WAS_SET="${LISTEN_ADDRESS+x}"
   PUBLIC_IP_WAS_SET="${PUBLIC_IP+x}"
+  SUB_PORT_WAS_SET="${SUB_PORT+x}"
+  SUB_TLS_WAS_SET="${SUB_TLS+x}"
 
   local mode="install"
   local arg
   for arg in "$@"; do
     case "${arg}" in
       --health-check|--healthcheck|healthcheck) mode="health" ;;
+      --renew-cert) mode="renew-cert" ;;
       doctor) mode="doctor" ;;
       info) mode="info" ;;
       --show-secrets) SHOW_SECRETS="true" ;;
@@ -160,8 +166,11 @@ exit_main() {
   # Config-render hook (used by the doctor drift check).
   XRAY_CONFIG_RENDERER="render_exit_xray_config"
 
+  RAYLINK_MODE="${mode}"
+
   case "${mode}" in
     health) run_healthcheck_mode ;;
+    renew-cert) run_cert_renew_mode ;;
     doctor|info)
       # Load install-time settings (TFO, metrics, pinned addresses) so the
       # drift comparison and info reflect how the node was actually built.

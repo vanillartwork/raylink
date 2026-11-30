@@ -110,6 +110,26 @@ run_doctor() {
     else _fail "nginx not running"; _fix "sudo systemctl start nginx"; fi
     if _dr_port_listening "${SUB_PORT}"; then _ok "Subscription port ${SUB_PORT} listening"
     else _fail "Subscription port ${SUB_PORT} not listening"; fi
+    # subscription.env holds the mode actually in use (the health check env
+    # file is absent when its timer is disabled).
+    local saved_tls
+    saved_tls="$(load_kv_file_var "${SUB_ENV_FILE}" SUB_TLS 2>/dev/null || true)"
+    [ -n "${saved_tls}" ] && SUB_TLS="${saved_tls}"
+    if sub_tls_enabled; then
+      local cert="${SUB_TLS_DIR}/fullchain.pem" cert_end
+      if [ -s "${cert}" ] && openssl x509 -checkend "${SUB_TLS_MIN_VALID_SECONDS}" -noout -in "${cert}" >/dev/null 2>&1 \
+         && ! openssl x509 -noout -issuer -in "${cert}" 2>/dev/null | grep -q 'raylink-placeholder'; then
+        cert_end="$(openssl x509 -noout -enddate -in "${cert}" 2>/dev/null | cut -d= -f2)"
+        _ok "Subscription certificate valid until ${cert_end}"
+      else
+        _fail "Subscription certificate missing, placeholder, or expiring within 2 days (${cert})"
+        _fix "open inbound TCP 80, then: sudo raylink ${RAYLINK_COMMAND} --renew-cert"
+      fi
+      if systemctl is-active --quiet "${CERT_RENEW_TIMER_NAME}"; then _ok "Certificate renewal timer active (${CERT_RENEW_TIMER_NAME})"
+      else _fail "Certificate renewal timer not active"; _fix "sudo raylink ${RAYLINK_COMMAND}"; fi
+      if _dr_port_listening 80; then _ok "Port 80 listening (certificate validation)"
+      else _fail "Port 80 not listening; certificate renewal will fail"; _fix "sudo nginx -t && sudo systemctl reload nginx"; fi
+    fi
   else
     _ok "Subscription disabled (skipped)"
   fi

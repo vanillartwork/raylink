@@ -32,12 +32,26 @@ parse_upstream_vless_uri() {
   fi
 
   UPSTREAM_UUID="${userinfo}"
-  UPSTREAM_ADDRESS="${hostport%%:*}"
-  if [ "${hostport#*:}" != "${hostport}" ]; then
-    UPSTREAM_PORT="${hostport##*:}"
-  else
-    UPSTREAM_PORT="${UPSTREAM_PORT:-443}"
-  fi
+  case "${hostport}" in
+    \[*\]:*)                           # [IPv6]:PORT
+      UPSTREAM_ADDRESS="${hostport%%]*}"
+      UPSTREAM_ADDRESS="${UPSTREAM_ADDRESS#[}"
+      UPSTREAM_PORT="${hostport##*]:}"
+      ;;
+    \[*\])                             # [IPv6] without a port
+      UPSTREAM_ADDRESS="${hostport#[}"
+      UPSTREAM_ADDRESS="${UPSTREAM_ADDRESS%]}"
+      UPSTREAM_PORT="${UPSTREAM_PORT:-443}"
+      ;;
+    *:*)                                # HOST:PORT
+      UPSTREAM_ADDRESS="${hostport%%:*}"
+      UPSTREAM_PORT="${hostport##*:}"
+      ;;
+    *)
+      UPSTREAM_ADDRESS="${hostport}"
+      UPSTREAM_PORT="${UPSTREAM_PORT:-443}"
+      ;;
+  esac
 
   local pair key value old_ifs
   old_ifs="${IFS}"
@@ -68,7 +82,7 @@ refresh_upstream_from_subscription() {
   fi
 
   local raw decoded content first_uri
-  raw="$(curl -fsSL -m 15 "${url}" 2>/dev/null || true)"
+  raw="$(curl -gfsSL -m 15 "${url}" 2>/dev/null || true)"
   if [ -z "${raw}" ]; then
     echo "Warning: failed to fetch upstream subscription: ${url}" >&2
     return 1
@@ -197,7 +211,11 @@ validate_upstream_config() {
     exit 1
   fi
 
-  if ! printf '%s' "${UPSTREAM_ADDRESS}" | grep -Eq '^[A-Za-z0-9._-]+$'; then
+  # Accept a hostname, an IPv4 literal, or an IPv6 literal (brackets optional;
+  # Xray's "address" field wants the bare IPv6 form).
+  UPSTREAM_ADDRESS="${UPSTREAM_ADDRESS#[}"
+  UPSTREAM_ADDRESS="${UPSTREAM_ADDRESS%]}"
+  if ! printf '%s' "${UPSTREAM_ADDRESS}" | grep -Eq '^[A-Za-z0-9._-]+$'      && ! printf '%s' "${UPSTREAM_ADDRESS}" | grep -Eq '^[0-9A-Fa-f]*:[0-9A-Fa-f:]*:[0-9A-Fa-f:]*$'; then
     echo "Error: UPSTREAM_ADDRESS contains invalid characters: ${UPSTREAM_ADDRESS}" >&2
     exit 1
   fi

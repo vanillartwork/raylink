@@ -12,7 +12,7 @@ detect_server_country_code() {
     "https://ipinfo.io/${PUBLIC_IP}/country" \
     "https://ipapi.co/${PUBLIC_IP}/country/" \
     "http://ip-api.com/line/${PUBLIC_IP}?fields=countryCode"; do
-    country="$(curl -4 -fsS -m 6 "${url}" 2>/dev/null | tr -dc 'A-Za-z' | tr '[:lower:]' '[:upper:]' | head -c 2 || true)"
+    country="$(curl -fsS -m 6 "${url}" 2>/dev/null | tr -dc 'A-Za-z' | tr '[:lower:]' '[:upper:]' | head -c 2 || true)"
     if printf '%s' "${country}" | grep -Eq '^[A-Z]{2}$'; then
       printf '%s\n' "${country}"
       return 0
@@ -179,5 +179,6 @@ write_dns_config() {
     dns_file="${RAYLINK_TEMPLATES}/clash/dns/foreign.yaml"
   fi
 
-  cat "${dns_file}"
+  : "${CLASH_IPV6:=false}"
+  render_template "${dns_file}" CLASH_IPV6
 }

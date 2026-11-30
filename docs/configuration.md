@@ -73,6 +73,70 @@ Aliases: `global`/`world`/`overseas` → `foreign`; `return`/`home`/`backhome`
 | `SUB_RATE_LIMIT` | `30r/m` | nginx `limit_req` rate |
 | `SUB_RATE_BURST` | `10` | nginx `limit_req` burst |
 
+The Universal URL (`/sub/TOKEN`) picks its format from the client's
+User-Agent: Clash-family clients (Clash Verge, Mihomo Party, FlClash, Stash,
+Clash Meta for Android) receive the Clash YAML; every other client, including
+Hiddify and `curl`, receives the base64 `vless://` list. The fixed endpoints
+`/sub/TOKEN/clash.yaml` and `/sub/TOKEN/vless` always return one format.
+Responses carry `profile-update-interval: 24` so clients refresh daily.
+
+## HTTPS subscription without a domain
+
+By default the subscription is plain HTTP, so the node credentials it returns
+cross the network in the clear. Set `SUB_TLS=acme` to serve it over HTTPS with
+a publicly trusted Let's Encrypt certificate **for the server's IP address**:
+no domain, no self-signed warnings.
+
+```bash
+sudo env SUB_TLS=acme SUB_PORT=8443 raylink exit
+# -> https://203.0.113.10:8443/sub/TOKEN
+```
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `SUB_TLS` | `off` | `off` = plain HTTP; `acme` = Let's Encrypt certificate, renewed automatically |
+| `ACME_EMAIL` | _(empty)_ | Optional ACME account email |
+| `SUB_TLS_RENEW_DAYS` | `3` | Days after issuance before an IP certificate is renewed |
+| `ACME_SH_REF` | `master` | acme.sh branch/tag to download |
+| `ACME_SH_DOWNLOAD_URL` | _(empty)_ | Direct acme.sh tarball URL (skips GitHub; `GITHUB_URL_PREFIX` also applies) |
+| `ACME_HOME` / `ACME_WEBROOT` / `SUB_TLS_DIR` | under `INSTALL_DIR` | acme.sh home, challenge webroot, installed cert/key |
+
+How it works:
+
+- Let's Encrypt IP certificates are short-lived (about 6 days) and can only be
+  validated over port 80 (http-01) or 443 (tls-alpn-01). Port 443 belongs to
+  REALITY, so RayLink adds a tiny nginx server on **TCP 80** that serves only
+  `/.well-known/acme-challenge/`. **Keep TCP 80 open to the whole internet**:
+  validation comes from several Let's Encrypt locations and recurs every few
+  days.
+- Until the first certificate arrives, nginx uses a throwaway self-signed one,
+  so the subscription is never exposed over plain HTTP.
+- Renewal is automatic. `raylink-exit-cert-renew.timer`
+  (`raylink-relay-cert-renew.timer` on a relay) runs twice a day. It lets acme.sh
+  renew every `SUB_TLS_RENEW_DAYS` days and forces a renewal if the installed
+  certificate ever has under 2 days left. nginx reloads after each renewal. The
+  health check also re-issues the certificate when the public IP changes.
+- With `PUBLIC_HOST` set, the same flow gets a normal certificate for that
+  domain instead of the IP.
+- The choice is remembered: a later plain `sudo raylink exit` keeps HTTPS.
+  Switch back with `SUB_TLS=off`.
+- Check status with `sudo raylink doctor`; force a renewal with
+  `sudo raylink exit --renew-cert`.
+
+If the first issuance fails (usually port 80 blocked by a cloud or local
+firewall), the installer stops with an error instead of printing links that
+would not work. Open TCP 80 and rerun.
+
+## Outbound safety
+
+The exit's Xray config sends traffic aimed at private, loopback, link-local,
+CGNAT and multicast addresses (IPv4 and IPv6, including the cloud metadata
+address `169.254.169.254`) to a blackhole. Anyone holding a shared link
+therefore cannot reach services that listen only on the server itself, its
+private network, or the provider's metadata endpoint. Domains are resolved
+first (`IPIfNonMatch`), so a hostname that resolves to such an address is
+blocked too.
+
 ## Health check timer
 
 | Variable | Default |
@@ -143,7 +207,10 @@ On an IPv6-only server the node auto-detects an IPv6 address and adjusts: Xray
 listens on `::`, nginx uses `listen [::]:PORT;`, and the VLESS link and
 subscription URLs bracket the address — `vless://uuid@[2001:db8::1]:443` and
 `http://[2001:db8::1]:8080/sub/TOKEN`. The Clash `server` field keeps the bare
-(quoted) IPv6 literal. The IPv4 path is unchanged.
+(quoted) IPv6 literal, and the generated Clash YAML turns on `ipv6: true` (core
+and DNS) so the client can dial it. The IPv4 path is unchanged. A relay can
+point at an IPv6 exit: `vless://…@[2001:db8::1]:443` links and
+`http://[2001:db8::1]:8080/sub/TOKEN` subscription URLs are both accepted.
 
 Caveats: clients need working IPv6 connectivity, and an IPv6-only server without
 NAT64 / IPv4 egress cannot reach IPv4-only sites — pick a dual-stack Reality

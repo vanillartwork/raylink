@@ -140,7 +140,7 @@ ensure_xray_service_identity() {
 
 write_xray_service() {
   render_template "${RAYLINK_TEMPLATES}/systemd/xray.service.tmpl" \
-    XRAY_SERVICE_DESC XRAY_SERVICE_USER XRAY_SERVICE_GROUP XRAY_CONFIG_DIR INSTALL_DIR XRAY_BIN XRAY_CONFIG \
+    XRAY_SERVICE_DESC XRAY_SERVICE_USER XRAY_SERVICE_GROUP XRAY_BIN XRAY_CONFIG \
     > "/etc/systemd/system/${XRAY_SERVICE}"
 }
 

@@ -7,8 +7,16 @@ write_clash_config() {
     TFO_YAML_VALUE="true"
   fi
 
-  # Static header, then the selected DNS profile, then the rendered proxies.
-  cat "${RAYLINK_TEMPLATES}/clash/base.yaml.tmpl" > "${CLASH_FILE}"
+  # IPv6-only nodes need IPv6 enabled in the client core (and AAAA answers in
+  # its DNS), otherwise Clash/Mihomo cannot dial the server at all. IPv4 nodes
+  # keep IPv6 off as before.
+  CLASH_IPV6="false"
+  if [ "${PUBLIC_IP_FAMILY:-4}" = 6 ]; then
+    CLASH_IPV6="true"
+  fi
+
+  # Header, then the selected DNS profile, then the rendered proxies.
+  render_template "${RAYLINK_TEMPLATES}/clash/base.yaml.tmpl" CLASH_IPV6 > "${CLASH_FILE}"
   write_dns_config >> "${CLASH_FILE}"
   # PUBLIC_CLASH_HOST is the unbracketed client host (a PUBLIC_HOST domain, or
   # the raw IP — Clash wants a bare literal, not a bracketed IPv6).
@@ -94,12 +102,27 @@ Subscription details:
   Token:       ${SUB_TOKEN}
   Nginx site:  ${NGINX_SITE}
   Rate limit:  ${SUB_RATE_LIMIT}, burst ${SUB_RATE_BURST}
+INFO_SUB_EOF
+    if [ "${SUB_SCHEME:-http}" = https ]; then
+      cat >> "${INFO_FILE}" <<INFO_TLS_EOF
+  HTTPS:       Let's Encrypt certificate for ${SUB_TLS_IDENTIFIER:-<pending>}
+  Cert files:  ${SUB_TLS_DIR}
+  Renewal:     ${CERT_RENEW_TIMER_NAME} (keep inbound TCP 80 open)
+
+Security note:
+  The subscription is served over HTTPS, but anyone holding the URL can still
+  read your full client config. Share it only with people you trust.
+INFO_TLS_EOF
+    else
+      cat >> "${INFO_FILE}" <<INFO_HTTP_EOF
 
 Security warning:
   This subscription is plain HTTP. Use it only on trusted networks.
   Do not share the URL publicly — it contains your full client config.
-  Consider restricting TCP ${SUB_PORT} to known source IPs via your cloud firewall.
-INFO_SUB_EOF
+  Consider SUB_TLS=acme (HTTPS without a domain), or restricting TCP ${SUB_PORT}
+  to known source IPs via your cloud firewall.
+INFO_HTTP_EOF
+    fi
   else
     cat >> "${INFO_FILE}" <<INFO_SUB_EOF
 

@@ -364,8 +364,13 @@ install_required_packages() {
     command -v nginx >/dev/null 2>&1 || packages+=(nginx)
   fi
 
-  apt update
-  apt install -y "${packages[@]}"
+  if ! command -v apt-get >/dev/null 2>&1; then
+    echo "Error: RayLink currently supports Debian/Ubuntu (apt) only." >&2
+    echo "This system has no apt-get. Use Ubuntu 24.04+ or Debian 12+." >&2
+    exit 1
+  fi
+  apt-get update
+  DEBIAN_FRONTEND=noninteractive apt-get install -y "${packages[@]}"
 }
 
 apply_tcp_tuning() {

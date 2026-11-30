@@ -82,6 +82,8 @@ or the individual `UPSTREAM_ADDRESS` / `UPSTREAM_UUID` / `UPSTREAM_PUBLIC_KEY`
 sudo systemctl disable --now raylink-relay-healthcheck.timer 2>/dev/null || true
 sudo rm -f /etc/systemd/system/raylink-relay-healthcheck.{timer,service}
 sudo rm -f /etc/raylink-relay-healthcheck.env
+sudo systemctl disable --now raylink-relay-cert-renew.timer 2>/dev/null || true
+sudo rm -f /etc/systemd/system/raylink-relay-cert-renew.{timer,service}
 sudo systemctl disable --now raylink-relay.service
 sudo rm -f /etc/systemd/system/raylink-relay.service
 sudo systemctl daemon-reload
@@ -158,6 +160,8 @@ This re-downloads the source tree into `/usr/local/lib/raylink/`. Node state in
 sudo systemctl disable --now raylink-exit-healthcheck.timer 2>/dev/null || true
 sudo rm -f /etc/systemd/system/raylink-exit-healthcheck.{timer,service}
 sudo rm -f /etc/raylink-exit-healthcheck.env
+sudo systemctl disable --now raylink-exit-cert-renew.timer 2>/dev/null || true
+sudo rm -f /etc/systemd/system/raylink-exit-cert-renew.{timer,service}
 
 sudo systemctl disable --now xray
 sudo rm -f /etc/systemd/system/xray.service
@@ -172,3 +176,19 @@ sudo rm -rf /usr/local/lib/raylink /usr/local/bin/raylink
 # Remove the Xray binary only if nothing else uses it:
 sudo rm -f /usr/local/bin/xray
 ```
+
+## HTTPS subscription certificate (`SUB_TLS=acme`)
+
+Issuance or renewal fails almost always because TCP 80 is not reachable from
+the internet. Check:
+
+```bash
+sudo raylink doctor                       # certificate expiry, renew timer, port 80
+sudo ss -ltnp | grep ':80 '               # nginx must listen on 80
+sudo journalctl -u raylink-exit-cert-renew.service -n 50
+```
+
+Open TCP 80 to `0.0.0.0/0` (and `::/0` on IPv6) in the cloud security group
+and in ufw/firewalld, then run `sudo raylink exit --renew-cert`
+(or `relay --renew-cert`). To go back to plain HTTP:
+`sudo env SUB_TLS=off raylink exit`.

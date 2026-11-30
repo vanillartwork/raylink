@@ -13,7 +13,6 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=${XRAY_CONFIG_DIR} ${INSTALL_DIR}
 ExecStart=${XRAY_BIN} run -config ${XRAY_CONFIG}
 Restart=on-failure
 RestartSec=5

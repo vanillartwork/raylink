@@ -1,9 +1,22 @@
 # Managed nginx site; overwritten only when content changes.
 limit_req_zone $binary_remote_addr zone=${SUB_LIMIT_ZONE}:10m rate=${SUB_RATE_LIMIT};
 
-server {
+# Universal URL format negotiation by User-Agent. Clash-family clients
+# (Clash Verge, Mihomo Party, FlClash, Stash, Clash Meta for Android, ...) get
+# the Clash YAML; everything else (v2rayN/NG, Shadowrocket, Hiddify, and curl
+# used by a relay refreshing its upstream) gets the base64 VLESS list.
+# The first matching regex wins, so the Hiddify line must stay above "clash"
+# (Hiddify's UA mentions ClashMeta). The variable name is zone-suffixed so the
+# exit and relay sites can be loaded together without a duplicate-map error.
+map $http_user_agent $${SUB_LIMIT_ZONE}_format {
+    default                             vless;
+    ~*hiddify                           vless;
+    ~*(clash|mihomo|stash|nyanpasu)     clash;
+}
+
+${NGINX_ACME_BLOCK}server {
     ${NGINX_LISTEN_DIRECTIVE}
-    server_name _;
+${NGINX_TLS_BLOCK}    server_name _;
 
     root ${SUB_ROOT};
     autoindex off;
@@ -12,14 +25,20 @@ server {
     # nginx access logs. Errors are still logged to the default error_log.
     access_log off;
 
-    # /sub/{TOKEN} -> /sub/{TOKEN}/vless
+    # /sub/{TOKEN} -> /sub/{TOKEN}/clash.yaml for Clash-family clients,
+    #                 /sub/{TOKEN}/vless otherwise.
     location ~ "^/sub/[A-Za-z0-9_-]{24,128}$" {
+        # "rewrite ... last" is one of the documented-safe uses of if.
+        if ($${SUB_LIMIT_ZONE}_format = clash) {
+            rewrite ^(.*)$ $1/clash.yaml last;
+        }
         limit_req zone=${SUB_LIMIT_ZONE} burst=${SUB_RATE_BURST} nodelay;
         try_files $uri/vless =404;
         default_type application/octet-stream;
         add_header Content-Disposition 'attachment; filename="sub.txt"' always;
         add_header X-Content-Type-Options nosniff always;
         add_header Cache-Control "no-store" always;
+        add_header profile-update-interval 24 always;
     }
 
     # Clash YAML endpoint.
@@ -29,6 +48,7 @@ server {
         default_type text/plain;
         add_header X-Content-Type-Options nosniff always;
         add_header Cache-Control "no-store" always;
+        add_header profile-update-interval 24 always;
     }
 
     # Legacy URI-list endpoint.
@@ -39,6 +59,7 @@ server {
         add_header Content-Disposition 'attachment; filename="vless-sub.txt"' always;
         add_header X-Content-Type-Options nosniff always;
         add_header Cache-Control "no-store" always;
+        add_header profile-update-interval 24 always;
     }
 
     # Browser-readable URI-list alias.
@@ -48,6 +69,7 @@ server {
         default_type text/plain;
         add_header X-Content-Type-Options nosniff always;
         add_header Cache-Control "no-store" always;
+        add_header profile-update-interval 24 always;
     }
 
     # Block hidden files.

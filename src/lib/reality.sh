@@ -59,6 +59,18 @@ check_reality_target() {
     -tls1_3 \
     </dev/null >"${REALITY_CHECK_LOG}" 2>&1; then
     echo "Reality target TLS 1.3 check passed."
+    # Advisory only: a good camouflage target also negotiates HTTP/2 and
+    # X25519 like a real browser session would. Never fatal.
+    if timeout 10 openssl s_client \
+      -connect "${dest_host}:${dest_port}" \
+      -servername "${REALITY_SERVER_NAME}" \
+      -tls1_3 -alpn h2 -groups X25519 \
+      </dev/null >>"${REALITY_CHECK_LOG}" 2>&1 \
+      && grep -q '^ALPN protocol: h2' "${REALITY_CHECK_LOG}"; then
+      echo "Reality target supports HTTP/2 + X25519."
+    else
+      echo "Note: Reality target did not negotiate HTTP/2 with X25519; a target that does is a better disguise."
+    fi
     return 0
   fi
 

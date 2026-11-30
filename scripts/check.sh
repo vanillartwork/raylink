@@ -41,35 +41,99 @@ fi
 
 echo ""
 echo "== template render dry-run =="
-if command -v envsubst >/dev/null 2>&1; then
-  # shellcheck source=/dev/null
-  RAYLINK_TEMPLATES="${SRC_DIR}/templates"
-  . "${SRC_DIR}/lib/common.sh"
+# Git Bash would rewrite "/CN=..." in openssl -subj into a Windows path.
+export MSYS2_ARG_CONV_EXCL="/CN="
+PYTHON="$(command -v python3 || command -v python || true)"
+if command -v envsubst >/dev/null 2>&1 && [ -n "${PYTHON}" ]; then
+  # Run in a subshell so the sourced libraries and sample values stay local.
+  # The real render functions are used (not hand-copied variable lists) so a
+  # placeholder added to a template without its renderer is caught here.
+  (
+    set +e
+    RAYLINK_TEMPLATES="${SRC_DIR}/templates"
+    # shellcheck source=/dev/null
+    . "${SRC_DIR}/lib/common.sh"
+    # shellcheck source=/dev/null
+    . "${SRC_DIR}/lib/xray.sh"
+    # shellcheck source=/dev/null
+    . "${SRC_DIR}/lib/dns.sh"
 
-  PORT=443 SUB_PORT=8080 SUB_ROOT=/opt/x/public SUB_RATE_LIMIT=30r/m SUB_RATE_BURST=10 \
-  SUB_LIMIT_ZONE=cloud_xray_sub_limit \
-  UUID=11111111-1111-1111-1111-111111111111 FLOW=xtls-rprx-vision TFO_JSON_VALUE=false \
-  LISTEN_ADDRESS=0.0.0.0 REALITY_DEST=www.cloudflare.com:443 REALITY_SERVER_NAME=www.cloudflare.com \
-  PRIVATE_KEY=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa SHORT_ID=0123456789abcdef \
-  UPSTREAM_ADDRESS=203.0.113.10 UPSTREAM_PORT=443 UPSTREAM_UUID=22222222-2222-2222-2222-222222222222 \
-  UPSTREAM_FLOW=xtls-rprx-vision UPSTREAM_SERVER_NAME=www.apple.com UPSTREAM_FINGERPRINT=safari \
-  UPSTREAM_PUBLIC_KEY=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb UPSTREAM_SHORT_ID=abcdef0123456789 \
-  bash -c '
-    set -e
-    RAYLINK_TEMPLATES="'"${RAYLINK_TEMPLATES}"'"
-    . "'"${SRC_DIR}"'/lib/common.sh"
-    render_template "${RAYLINK_TEMPLATES}/xray/server.json.tmpl" \
-      LISTEN_ADDRESS PORT UUID FLOW TFO_JSON_VALUE REALITY_DEST REALITY_SERVER_NAME PRIVATE_KEY SHORT_ID \
-      | python3 -m json.tool >/dev/null && echo "  ok: xray/server.json.tmpl renders valid JSON"
-    render_template "${RAYLINK_TEMPLATES}/xray/relay-server.json.tmpl" \
-      LISTEN_ADDRESS PORT UUID FLOW TFO_JSON_VALUE REALITY_DEST REALITY_SERVER_NAME PRIVATE_KEY SHORT_ID \
-      UPSTREAM_ADDRESS UPSTREAM_PORT UPSTREAM_UUID UPSTREAM_FLOW UPSTREAM_SERVER_NAME \
-      UPSTREAM_FINGERPRINT UPSTREAM_PUBLIC_KEY UPSTREAM_SHORT_ID \
-      | python3 -m json.tool >/dev/null && echo "  ok: xray/relay-server.json.tmpl renders valid JSON"
-    render_template "${RAYLINK_TEMPLATES}/nginx/subscription.conf.tmpl" \
-      SUB_LIMIT_ZONE SUB_RATE_LIMIT SUB_PORT SUB_ROOT SUB_RATE_BURST \
-      | grep -q "binary_remote_addr" && echo "  ok: nginx template preserves nginx \$variables"
-  ' || rc=1
+    PORT=443 ENABLE_TFO=true LISTEN_ADDRESS=0.0.0.0
+    UUID=11111111-1111-1111-1111-111111111111 FLOW=xtls-rprx-vision
+    REALITY_DEST=www.cloudflare.com:443 REALITY_SERVER_NAME=www.cloudflare.com
+    PRIVATE_KEY=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa SHORT_ID=0123456789abcdef
+    UPSTREAM_ADDRESS=2001:db8::10 UPSTREAM_PORT=443 UPSTREAM_UUID=22222222-2222-2222-2222-222222222222
+    UPSTREAM_FLOW=xtls-rprx-vision UPSTREAM_SERVER_NAME=www.apple.com UPSTREAM_FINGERPRINT=safari
+    UPSTREAM_PUBLIC_KEY=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb UPSTREAM_SHORT_ID=abcdef0123456789
+    SUB_PORT=8080 SUB_ROOT=/opt/x/public SUB_RATE_LIMIT=30r/m SUB_RATE_BURST=10
+    SUB_LIMIT_ZONE=cloud_xray_sub_limit NGINX_LISTEN_DIRECTIVE="listen 8080;"
+    tmp="$(mktemp)"
+    sub_rc=0
+
+    # pass LABEL: print ok, or FAIL and remember it.
+    report() {
+      if [ "$1" -eq 0 ]; then echo "  ok: $2"; else echo "  FAIL: $2"; sub_rc=1; fi
+    }
+    # No ${VAR} placeholder may survive rendering.
+    no_leftovers() { ! grep -q '\${[A-Z_]*}' "$1"; }
+
+    for ENABLE_XRAY_METRICS in false true; do
+      render_exit_xray_config "${tmp}" && "${PYTHON}" -m json.tool "${tmp}" >/dev/null && no_leftovers "${tmp}"
+      report $? "exit xray config is valid JSON (metrics=${ENABLE_XRAY_METRICS})"
+      render_relay_xray_config "${tmp}" && "${PYTHON}" -m json.tool "${tmp}" >/dev/null && no_leftovers "${tmp}"
+      report $? "relay xray config is valid JSON (metrics=${ENABLE_XRAY_METRICS})"
+    done
+
+    # shellcheck source=/dev/null
+    . "${SRC_DIR}/lib/subscription_tls.sh"
+    render_nginx_site() {
+      render_template "${RAYLINK_TEMPLATES}/nginx/subscription.conf.tmpl" \
+        SUB_LIMIT_ZONE SUB_RATE_LIMIT NGINX_ACME_BLOCK NGINX_LISTEN_DIRECTIVE NGINX_TLS_BLOCK \
+        SUB_ROOT SUB_RATE_BURST > "${tmp}"
+    }
+
+    ENABLE_SUBSCRIPTION=true SUB_TLS=off
+    prepare_subscription_tls && render_nginx_site \
+      && grep -q 'binary_remote_addr' "${tmp}" && no_leftovers "${tmp}" \
+      && [ "$(grep -c '^server {' "${tmp}")" -eq 1 ] && ! grep -q 'ssl' "${tmp}"
+    report $? "nginx site (plain HTTP) renders and keeps nginx \$variables"
+
+    tls_tmp="$(mktemp -d)"
+    SUB_TLS=acme SUB_PORT=8443 ACME_WEBROOT="${tls_tmp}/web" SUB_TLS_DIR="${tls_tmp}/tls"
+    for fam in 4 6; do
+      if [ "${fam}" = 4 ]; then PUBLIC_IP=203.0.113.10; want='server_name 203.0.113.10;'
+      else PUBLIC_IP=2001:db8::1; want='server_name [2001:db8::1];'; fi
+      PUBLIC_IP_FAMILY="${fam}"
+      NGINX_LISTEN_DIRECTIVE="listen 8443 ssl;"
+      prepare_subscription_tls && render_nginx_site && no_leftovers "${tmp}" \
+        && [ "${SUB_SCHEME}" = https ] \
+        && grep -q 'ssl_certificate_key' "${tmp}" \
+        && grep -qF "${want}" "${tmp}" \
+        && grep -q 'acme-challenge' "${tmp}" \
+        && [ "$(grep -c '^server {' "${tmp}")" -eq 2 ]
+      report $? "nginx site (HTTPS, IPv${fam}) renders ACME + TLS blocks"
+    done
+    openssl x509 -noout -in "${tls_tmp}/tls/fullchain.pem" >/dev/null 2>&1
+    report $? "placeholder certificate is generated"
+    rm -rf "${tls_tmp}"
+    for unit in cert-renew.service cert-renew.timer; do
+      NODE_ROLE=Exit INSTALL_DIR=/opt/x ACME_HOME=/opt/x/acme SUB_ENV_FILE=/opt/x/subscription.env \
+      CERT_RENEW_EXEC="/usr/local/bin/raylink exit --renew-cert" CERT_RENEW_SERVICE_NAME=x.service \
+      render_template "${RAYLINK_TEMPLATES}/systemd/${unit}.tmpl" \
+        NODE_ROLE INSTALL_DIR ACME_HOME SUB_TLS_DIR SUB_ENV_FILE CERT_RENEW_EXEC CERT_RENEW_SERVICE_NAME > "${tmp}" \
+        && no_leftovers "${tmp}"
+      report $? "systemd ${unit} renders"
+    done
+
+    for DNS_EFFECTIVE_PROFILE in mixed foreign domestic minimal; do
+      CLASH_IPV6=true
+      write_dns_config > "${tmp}" && grep -q 'ipv6: true' "${tmp}" && no_leftovers "${tmp}"
+      report $? "clash dns profile '${DNS_EFFECTIVE_PROFILE}' renders"
+    done
+
+    rm -f "${tmp}"
+    exit "${sub_rc}"
+  ) || rc=1
 else
   echo "  envsubst not installed; skipping."
 fi

@@ -56,6 +56,16 @@ write_relay_healthcheck_env_file() {
     NGINX_SITE_LINK "${NGINX_SITE_LINK}"
     SUB_RATE_LIMIT "${SUB_RATE_LIMIT}"
     SUB_RATE_BURST "${SUB_RATE_BURST}"
+    SUB_TLS "${SUB_TLS}"
+    ACME_EMAIL "${ACME_EMAIL}"
+    ACME_HOME "${ACME_HOME}"
+    ACME_WEBROOT "${ACME_WEBROOT}"
+    ACME_SH_REF "${ACME_SH_REF}"
+    ACME_SH_DOWNLOAD_URL "${ACME_SH_DOWNLOAD_URL}"
+    SUB_TLS_DIR "${SUB_TLS_DIR}"
+    SUB_TLS_RENEW_DAYS "${SUB_TLS_RENEW_DAYS}"
+    CERT_RENEW_SERVICE_NAME "${CERT_RENEW_SERVICE_NAME}"
+    CERT_RENEW_TIMER_NAME "${CERT_RENEW_TIMER_NAME}"
   )
   [ -n "${LISTEN_ADDRESS_WAS_SET:-}" ] && kv+=( LISTEN_ADDRESS "${LISTEN_ADDRESS}" )
   [ -n "${PUBLIC_IP_WAS_SET:-}" ] && kv+=( PUBLIC_IP "${PUBLIC_IP}" )
@@ -233,6 +243,9 @@ run_relay_full_install() {
   echo ""
   if is_true "${ENABLE_SUBSCRIPTION}"; then
     echo "Important: allow inbound TCP ${PORT} and ${SUB_PORT} on the relay (clients connect only to the relay)."
+    if sub_tls_enabled; then
+      echo "HTTPS subscription: also keep inbound TCP 80 open to everyone (certificate validation and renewal)."
+    fi
   else
     echo "Important: allow inbound TCP ${PORT} on the relay (clients connect only to the relay)."
   fi
@@ -261,6 +274,8 @@ relay_main() {
   ENABLE_SUBSCRIPTION_WAS_SET="${ENABLE_SUBSCRIPTION+x}"
   LISTEN_ADDRESS_WAS_SET="${LISTEN_ADDRESS+x}"
   PUBLIC_IP_WAS_SET="${PUBLIC_IP+x}"
+  SUB_PORT_WAS_SET="${SUB_PORT+x}"
+  SUB_TLS_WAS_SET="${SUB_TLS+x}"
 
   relay_map_inbound_aliases
 
@@ -269,6 +284,7 @@ relay_main() {
   for arg in "$@"; do
     case "${arg}" in
       --health-check|--healthcheck|healthcheck) mode="health" ;;
+      --renew-cert) mode="renew-cert" ;;
       doctor) mode="doctor" ;;
       info) mode="info" ;;
       --show-secrets) SHOW_SECRETS="true" ;;
@@ -289,8 +305,11 @@ relay_main() {
   XRAY_CONFIG_RENDERER="render_relay_xray_config"
   HEALTHCHECK_ENV_WRITER="write_relay_healthcheck_env_file"
 
+  RAYLINK_MODE="${mode}"
+
   case "${mode}" in
     health) run_relay_healthcheck_mode ;;
+    renew-cert) run_cert_renew_mode ;;
     doctor|info)
       # shellcheck source=/dev/null
       [ -f "${HEALTHCHECK_ENV_FILE}" ] && . "${HEALTHCHECK_ENV_FILE}"

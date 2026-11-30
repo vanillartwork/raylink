@@ -79,8 +79,14 @@ TCP connections on the following ports:
 | `22` | your IP | SSH login |
 | `443` | `0.0.0.0/0` (and `::/0` on IPv6) | the node itself |
 | `8080` | your IP if possible | HTTP subscription (optional) |
+| `80` | `0.0.0.0/0` (and `::/0` on IPv6) | only with `SUB_TLS=acme`: certificate validation for the HTTPS subscription |
 
 Notes:
+
+- **HTTPS subscription without a domain**: install with
+  `SUB_TLS=acme SUB_PORT=8443` to get a trusted Let's Encrypt certificate for
+  the server IP, renewed automatically. Open `8443` instead of `8080`, plus `80`.
+  See [configuration](configuration.md#https-subscription-without-a-domain).
 
 - **No UDP needed**: Xray VLESS Reality is built on the TCP transport protocol;
   opening UDP ports is unnecessary.
@@ -168,6 +174,8 @@ The installer serves three link types. Use the one your client supports (see [Ap
 | **Clash Subscription URL** | `http://SERVER:8080/sub/TOKEN/clash.yaml` |
 | **Direct VLESS Link** | `vless://…` |
 
+The Universal URL detects Clash-family clients by their User-Agent and serves
+them the Clash YAML, so in most cases sharing that one link is enough.
 When HTTP subscription is enabled, the installer prints the two subscription
 URLs; when it is disabled, it prints the Direct VLESS Link instead.
 
