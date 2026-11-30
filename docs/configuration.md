@@ -82,19 +82,23 @@ Responses carry `profile-update-interval: 24` so clients refresh daily.
 
 ## HTTPS subscription without a domain
 
-By default the subscription is plain HTTP, so the node credentials it returns
-cross the network in the clear. Set `SUB_TLS=acme` to serve it over HTTPS with
-a publicly trusted Let's Encrypt certificate **for the server's IP address**:
-no domain, no self-signed warnings.
+The subscription returns your full node credentials, so by default RayLink
+serves it over **HTTPS with a publicly trusted Let's Encrypt certificate for
+the server's IP address**: no domain, no self-signed warnings, nothing to set.
+Just open **TCP 80** (in addition to `443` and `8080`) before installing:
 
 ```bash
-sudo env SUB_TLS=acme SUB_PORT=8443 raylink exit
-# -> https://203.0.113.10:8443/sub/TOKEN
+curl -fsSL https://raw.githubusercontent.com/vanillartwork/raylink/main/install.sh | sudo bash -s -- exit
+# -> https://203.0.113.10:8080/sub/TOKEN
 ```
+
+If the certificate cannot be obtained (TCP 80 closed, GitHub unreachable for
+the acme.sh download, ...), the install does **not** fail: it prints a warning
+and serves the subscription over plain HTTP as before.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `SUB_TLS` | `off` | `off` = plain HTTP; `acme` = Let's Encrypt certificate, renewed automatically |
+| `SUB_TLS` | `auto` | `auto` = try HTTPS, fall back to HTTP; `acme` = HTTPS required (install stops if issuance fails); `off` = plain HTTP |
 | `ACME_EMAIL` | _(empty)_ | Optional ACME account email |
 | `SUB_TLS_RENEW_DAYS` | `3` | Days after issuance before an IP certificate is renewed |
 | `ACME_SH_REF` | `master` | acme.sh branch/tag to download |
@@ -109,8 +113,8 @@ How it works:
   `/.well-known/acme-challenge/`. **Keep TCP 80 open to the whole internet**:
   validation comes from several Let's Encrypt locations and recurs every few
   days.
-- Until the first certificate arrives, nginx uses a throwaway self-signed one,
-  so the subscription is never exposed over plain HTTP.
+- While the first certificate is being requested, nginx uses a throwaway
+  self-signed one.
 - Renewal is automatic. `raylink-exit-cert-renew.timer`
   (`raylink-relay-cert-renew.timer` on a relay) runs twice a day. It lets acme.sh
   renew every `SUB_TLS_RENEW_DAYS` days and forces a renewal if the installed
@@ -118,14 +122,14 @@ How it works:
   health check also re-issues the certificate when the public IP changes.
 - With `PUBLIC_HOST` set, the same flow gets a normal certificate for that
   domain instead of the IP.
-- The choice is remembered: a later plain `sudo raylink exit` keeps HTTPS.
-  Switch back with `SUB_TLS=off`.
+- The outcome is remembered (saved as `acme` or `off`), so a later plain
+  `sudo raylink exit` keeps the same links, and the periodic health check never
+  switches between HTTP and HTTPS on its own.
+- Fell back to HTTP and want HTTPS now? Open TCP 80, then
+  `sudo env SUB_TLS=acme raylink exit`. Back to HTTP: `SUB_TLS=off`.
+  Either switch changes the link scheme, so re-share the new URL.
 - Check status with `sudo raylink doctor`; force a renewal with
   `sudo raylink exit --renew-cert`.
-
-If the first issuance fails (usually port 80 blocked by a cloud or local
-firewall), the installer stops with an error instead of printing links that
-would not work. Open TCP 80 and rerun.
 
 ## Outbound safety
 

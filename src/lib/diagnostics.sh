@@ -115,7 +115,9 @@ run_doctor() {
     local saved_tls
     saved_tls="$(load_kv_file_var "${SUB_ENV_FILE}" SUB_TLS 2>/dev/null || true)"
     [ -n "${saved_tls}" ] && SUB_TLS="${saved_tls}"
-    if sub_tls_enabled; then
+    # Only a resolved "acme" means a certificate is expected; an unresolved
+    # "auto" (node installed before HTTPS existed) is still plain HTTP.
+    if [ "$(sub_tls_mode)" = acme ]; then
       local cert="${SUB_TLS_DIR}/fullchain.pem" cert_end
       if [ -s "${cert}" ] && openssl x509 -checkend "${SUB_TLS_MIN_VALID_SECONDS}" -noout -in "${cert}" >/dev/null 2>&1 \
          && ! openssl x509 -noout -issuer -in "${cert}" 2>/dev/null | grep -q 'raylink-placeholder'; then

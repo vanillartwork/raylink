@@ -115,6 +115,23 @@ if command -v envsubst >/dev/null 2>&1 && [ -n "${PYTHON}" ]; then
     done
     openssl x509 -noout -in "${tls_tmp}/tls/fullchain.pem" >/dev/null 2>&1
     report $? "placeholder certificate is generated"
+
+    # SUB_TLS modes: default auto; auto degrades to plain HTTP when HTTPS is
+    # impossible instead of aborting.
+    ( unset SUB_TLS; [ "$(sub_tls_mode)" = auto ] ) \
+      && ( SUB_TLS=ACME; [ "$(sub_tls_mode)" = acme ] ) \
+      && ( SUB_TLS=off; ! sub_tls_enabled ) \
+      && ! ( SUB_TLS=bogus; sub_tls_mode >/dev/null 2>&1 )
+    report $? "SUB_TLS mode parsing (auto / acme / off / invalid)"
+    ( SUB_TLS=auto SUB_PORT=80; prepare_subscription_tls >/dev/null \
+        && [ "${SUB_SCHEME}" = http ] && [ "${SUB_TLS}" = off ] && [ -z "${NGINX_ACME_BLOCK}" ] )
+    report $? "SUB_TLS=auto falls back to HTTP when port 80 is the subscription port"
+    ( SUB_TLS=acme SUB_PORT=80; prepare_subscription_tls >/dev/null 2>&1 ); [ $? -ne 0 ]
+    report $? "SUB_TLS=acme refuses SUB_PORT=80"
+    for f in "${SRC_DIR}"/defaults/exit.env "${SRC_DIR}"/defaults/relay.env; do
+      grep -q '^: "${SUB_TLS:=auto}"' "${f}"
+      report $? "$(basename "${f}") defaults SUB_TLS to auto"
+    done
     rm -rf "${tls_tmp}"
     for unit in cert-renew.service cert-renew.timer; do
       NODE_ROLE=Exit INSTALL_DIR=/opt/x ACME_HOME=/opt/x/acme SUB_ENV_FILE=/opt/x/subscription.env \

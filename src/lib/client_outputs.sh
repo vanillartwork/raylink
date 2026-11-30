@@ -119,8 +119,8 @@ INFO_TLS_EOF
 Security warning:
   This subscription is plain HTTP. Use it only on trusted networks.
   Do not share the URL publicly — it contains your full client config.
-  Consider SUB_TLS=acme (HTTPS without a domain), or restricting TCP ${SUB_PORT}
-  to known source IPs via your cloud firewall.
+  For HTTPS without a domain: open inbound TCP 80, then run
+  sudo env SUB_TLS=acme raylink ${RAYLINK_COMMAND:-exit}
 INFO_HTTP_EOF
     fi
   else

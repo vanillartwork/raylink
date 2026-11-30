@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
-# Optional HTTPS for the subscription endpoint (SUB_TLS=acme).
+# HTTPS for the subscription endpoint.
+#
+# SUB_TLS=auto (default): try to get a certificate; if that fails (usually
+#   because TCP 80 is closed), fall back to plain HTTP. The outcome is saved
+#   as acme or off, so later runs keep the same links.
+# SUB_TLS=acme: HTTPS is required; the install stops if issuance fails.
+# SUB_TLS=off:  plain HTTP.
 #
 # Without a domain, Let's Encrypt can still issue a publicly trusted
 # certificate for the server's IP address. IP certificates are short-lived
@@ -18,16 +24,25 @@
 
 SUB_TLS_MIN_VALID_SECONDS=172800   # renew when fewer than 2 days remain
 
-sub_tls_enabled() {
-  is_true "${ENABLE_SUBSCRIPTION:-false}" || return 1
-  case "$(printf '%s' "${SUB_TLS:-off}" | tr '[:upper:]' '[:lower:]')" in
-    acme|letsencrypt|on|true|yes|1) return 0 ;;
-    off|false|no|0|"") return 1 ;;
+# Normalized mode: auto, acme, or off.
+sub_tls_mode() {
+  case "$(printf '%s' "${SUB_TLS:-auto}" | tr '[:upper:]' '[:lower:]')" in
+    auto|"") printf 'auto' ;;
+    acme|letsencrypt|on|true|yes|1) printf 'acme' ;;
+    off|false|no|0) printf 'off' ;;
     *)
-      echo "Error: unknown SUB_TLS=${SUB_TLS}. Valid values: off, acme." >&2
+      echo "Error: unknown SUB_TLS=${SUB_TLS}. Valid values: auto, acme, off." >&2
       exit 1
       ;;
   esac
+}
+
+# True when this run should attempt HTTPS (acme, or auto not yet resolved).
+sub_tls_enabled() {
+  is_true "${ENABLE_SUBSCRIPTION:-false}" || return 1
+  local mode
+  mode="$(sub_tls_mode)" || exit 1
+  [ "${mode}" != off ]
 }
 
 # The certificate identifier: the PUBLIC_HOST domain if set, else the raw IP.
@@ -132,12 +147,19 @@ prepare_subscription_tls() {
 
   local ident server_name acme_listen
   ident="$(sub_tls_identifier)"
+  local problem=""
   if [ -z "${ident}" ]; then
-    echo "Error: SUB_TLS=acme needs a public IP or PUBLIC_HOST for the certificate." >&2
-    exit 1
+    problem="a certificate needs a public IP or PUBLIC_HOST"
+  elif [ "${SUB_PORT}" = 80 ]; then
+    problem="port 80 is reserved for certificate validation; pick another SUB_PORT"
   fi
-  if [ "${SUB_PORT}" = 80 ]; then
-    echo "Error: with SUB_TLS=acme, port 80 is reserved for certificate validation; pick another SUB_PORT (e.g. 8443)." >&2
+  if [ -n "${problem}" ]; then
+    if [ "$(sub_tls_mode)" = auto ]; then
+      echo "Note: HTTPS subscription skipped (${problem}); using plain HTTP."
+      SUB_TLS="off"
+      return 0
+    fi
+    echo "Error: SUB_TLS=acme: ${problem}." >&2
     exit 1
   fi
 
@@ -222,7 +244,7 @@ ensure_subscription_certificate() {
   _acme_sh "${issue_args[@]}" || rc=$?
   # acme.sh exits 2 when the certificate exists and is not due: that is fine.
   if [ "${rc}" -ne 0 ] && [ "${rc}" -ne 2 ]; then
-    echo "Error: certificate issuance for ${ident} failed (acme.sh exit ${rc})." >&2
+    echo "Certificate issuance for ${ident} failed (acme.sh exit ${rc})." >&2
     echo "Check that inbound TCP 80 is open to the internet in the cloud firewall" >&2
     echo "and the local firewall, and that nothing else answers on port 80 for ${ident}." >&2
     return 1

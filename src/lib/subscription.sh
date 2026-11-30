@@ -71,17 +71,16 @@ configure_subscription() {
     exit 1
   fi
 
-  # Optional HTTPS: sets SUB_SCHEME and the nginx TLS / ACME fragments.
-  prepare_subscription_tls
+  # The timer-driven health check never switches modes: an unresolved "auto"
+  # (e.g. a node installed before HTTPS existed) stays on plain HTTP there,
+  # so links already shared do not change behind the user's back.
+  if [ "${RAYLINK_MODE:-install}" = health ] && [ "$(sub_tls_mode)" = auto ]; then
+    SUB_TLS="off"
+  fi
 
-  # PUBLIC_URL_HOST brackets IPv6 literals; equals PUBLIC_IP for IPv4/hostnames.
-  local url_host="${PUBLIC_URL_HOST:-${PUBLIC_IP}}"
-  local base_url="${SUB_SCHEME}://${url_host}:${SUB_PORT}/sub/${SUB_TOKEN}"
-  SUB_DIR="${SUB_ROOT}/sub/${SUB_TOKEN}"
-  SUBSCRIPTION_URL_UNIVERSAL="${base_url}"
-  SUBSCRIPTION_URL_CLASH="${base_url}/clash.yaml"
-  # Legacy alias kept in subscription.env.
-  SUBSCRIPTION_URL_VLESS="${base_url}/vless"
+  # HTTPS (default auto): sets SUB_SCHEME and the nginx TLS / ACME fragments.
+  prepare_subscription_tls
+  _compute_subscription_urls
 
   # Remove the old token directory when the token changes.
   if [ -n "${old_token}" ] && [ "${old_token}" != "${SUB_TOKEN}" ]; then
@@ -113,22 +112,69 @@ configure_subscription() {
   # rewritten with the final certificate state at the end.
   _write_subscription_env "${old_tls_ident}"
 
+  _apply_subscription_site
+
+  # nginx now answers the port-80 challenge, so the certificate can be issued.
+  if sub_tls_enabled; then
+    if ensure_subscription_certificate; then
+      # Record the resolved mode so later runs keep HTTPS.
+      SUB_TLS="acme"
+      install_cert_renew_timer
+    elif [ "${RAYLINK_MODE:-install}" = health ]; then
+      echo "Warning: subscription certificate could not be issued or renewed; keeping the current one." >&2
+      SUB_TLS_IDENTIFIER="$(load_kv_file_var "${SUB_ENV_FILE}" SUB_TLS_IDENTIFIER 2>/dev/null || true)"
+    elif [ "$(sub_tls_mode)" = auto ]; then
+      echo "Warning: could not get an HTTPS certificate; serving the subscription over plain HTTP instead." >&2
+      echo "To switch to HTTPS later: open inbound TCP 80, then run" >&2
+      echo "  sudo env SUB_TLS=acme raylink ${RAYLINK_COMMAND:-exit}" >&2
+      # Remembered as off, so later plain reruns keep the same http:// links.
+      SUB_TLS="off"
+      prepare_subscription_tls
+      _compute_subscription_urls
+      _apply_subscription_site
+      disable_cert_renew_timer
+    else
+      echo "Error: HTTPS subscription is not usable until the certificate is issued." >&2
+      echo "Fix the port-80 issue above and rerun: sudo raylink ${RAYLINK_COMMAND:-exit}" >&2
+      echo "Or rerun with SUB_TLS=off to go back to plain HTTP." >&2
+      exit 1
+    fi
+  else
+    disable_cert_renew_timer
+  fi
+
+  _write_subscription_env "${SUB_TLS_IDENTIFIER:-}"
+}
+
+_compute_subscription_urls() {
+  # PUBLIC_URL_HOST brackets IPv6 literals; equals PUBLIC_IP for IPv4/hostnames.
+  local url_host="${PUBLIC_URL_HOST:-${PUBLIC_IP}}"
+  local base_url="${SUB_SCHEME}://${url_host}:${SUB_PORT}/sub/${SUB_TOKEN}"
+  SUB_DIR="${SUB_ROOT}/sub/${SUB_TOKEN}"
+  SUBSCRIPTION_URL_UNIVERSAL="${base_url}"
+  SUBSCRIPTION_URL_CLASH="${base_url}/clash.yaml"
+  # Legacy alias kept in subscription.env.
+  SUBSCRIPTION_URL_VLESS="${base_url}/vless"
+}
+
+# Render the nginx site for the current SUB_SCHEME and reload nginx if needed.
+_apply_subscription_site() {
   local tmp_nginx_site nginx_site_changed nginx_link_changed listen_ssl=""
   tmp_nginx_site="$(mktemp /tmp/raylink-nginx-site.XXXXXX)"
   nginx_site_changed=false
   nginx_link_changed=false
 
   # Family-aware listen directive: IPv4 keeps "listen PORT;"; IPv6 uses [::].
-  [ "${SUB_SCHEME}" = https ] && listen_ssl=" ssl"
+  if [ "${SUB_SCHEME}" = https ]; then
+    listen_ssl=" ssl"
+  fi
   if [ "${PUBLIC_IP_FAMILY:-4}" = 6 ]; then
     NGINX_LISTEN_DIRECTIVE="listen [::]:${SUB_PORT}${listen_ssl};"
   else
     NGINX_LISTEN_DIRECTIVE="listen ${SUB_PORT}${listen_ssl};"
   fi
 
-  render_template "${RAYLINK_TEMPLATES}/nginx/subscription.conf.tmpl" \
-    SUB_LIMIT_ZONE SUB_RATE_LIMIT NGINX_ACME_BLOCK NGINX_LISTEN_DIRECTIVE NGINX_TLS_BLOCK SUB_ROOT SUB_RATE_BURST \
-    > "${tmp_nginx_site}"
+  render_template "${RAYLINK_TEMPLATES}/nginx/subscription.conf.tmpl"     SUB_LIMIT_ZONE SUB_RATE_LIMIT NGINX_ACME_BLOCK NGINX_LISTEN_DIRECTIVE NGINX_TLS_BLOCK SUB_ROOT SUB_RATE_BURST     > "${tmp_nginx_site}"
 
   if [ ! -f "${NGINX_SITE}" ] || ! cmp -s "${tmp_nginx_site}" "${NGINX_SITE}"; then
     install -m 644 "${tmp_nginx_site}" "${NGINX_SITE}"
@@ -152,25 +198,6 @@ configure_subscription() {
   else
     echo "nginx subscription site unchanged; skip reload."
   fi
-
-  # nginx now answers the port-80 challenge, so the certificate can be issued.
-  if sub_tls_enabled; then
-    if ensure_subscription_certificate; then
-      install_cert_renew_timer
-    elif [ "${RAYLINK_MODE:-install}" = health ]; then
-      echo "Warning: subscription certificate could not be issued or renewed; keeping the current one." >&2
-      SUB_TLS_IDENTIFIER="$(load_kv_file_var "${SUB_ENV_FILE}" SUB_TLS_IDENTIFIER 2>/dev/null || true)"
-    else
-      echo "Error: HTTPS subscription is not usable until the certificate is issued." >&2
-      echo "Fix the port-80 issue above and rerun: sudo raylink ${RAYLINK_COMMAND:-exit}" >&2
-      echo "Or rerun with SUB_TLS=off to go back to plain HTTP." >&2
-      exit 1
-    fi
-  else
-    disable_cert_renew_timer
-  fi
-
-  _write_subscription_env "${SUB_TLS_IDENTIFIER:-}"
 }
 
 _write_subscription_env() {

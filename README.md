@@ -20,9 +20,9 @@ deployment, client-ready subscriptions, and automated self-healing.
 - **One-command deployment** — Xray-core, a hardened systemd service, BBR
   tuning, and persistent VLESS Reality credentials, in a single line.
 - **Client-ready subscriptions** — serves a Clash/Mihomo YAML and a universal,
-  auto-negotiating subscription; clients import a single URL. Optional HTTPS
-  with a Let's Encrypt certificate for the bare server IP (`SUB_TLS=acme`, no
-  domain needed, renewed automatically).
+  auto-negotiating subscription; clients import a single URL. Served over
+  HTTPS with a Let's Encrypt certificate for the bare server IP (no domain
+  needed, renewed automatically; falls back to HTTP if TCP 80 is closed).
 - **Self-healing automation** — a periodic health check re-detects the public IP, runs an
   end-to-end Reality self-test, and automatically attempts recovery (e.g., service restart, config regeneration, upstream refresh, or target fallback) to maintain connectivity.
 - **Relay mode** — chain `Client → Relay → Exit` to hide the exit node or
@@ -51,7 +51,7 @@ Client → Relay:443 → Exit:443 → Internet
 
 > For detailed instructions, see [here](docs/getting-started.md)
 
-On a Linux server, allow inbound TCP traffic on ports `443` and `8080`, then run:
+On a Linux server, allow inbound TCP traffic on ports `80`, `443` and `8080`, then run:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/vanillartwork/raylink/main/install.sh | sudo bash -s -- exit
@@ -72,10 +72,10 @@ To deploy a Relay node upstream of your existing Exit node, please log in to you
 following deployment command:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/vanillartwork/raylink/main/install.sh | sudo env UPSTREAM_SUBSCRIPTION_URL='http://EXIT_IP:8080/sub/TOKEN' bash -s -- relay
+curl -fsSL https://raw.githubusercontent.com/vanillartwork/raylink/main/install.sh | sudo env UPSTREAM_SUBSCRIPTION_URL='https://EXIT_IP:8080/sub/TOKEN' bash -s -- relay
 ```
 
-> Replace `http://EXIT_IP:8080/sub/TOKEN` with your exit's actual Universal Subscription URL.
+> Replace `https://EXIT_IP:8080/sub/TOKEN` with your exit's actual Universal Subscription URL.
 
 ### Documentation
 
@@ -134,7 +134,7 @@ Reality）的模块化安装器和 CLI，提供一键部署、开箱即用的客
 ### 核心特性
 
 - **一条命令极速部署** — 自动完成 Xray-core 安装、systemd 服务加固、BBR 网络调优及持久化 VLESS Reality 凭据配置，一行代码即可就绪。
-- **开箱即用的客户端订阅** — 提供 Clash/Mihomo 配置文件和一个按客户端自动协商格式的通用订阅，客户端只需导入一个 URL 即可连接使用；可选 `SUB_TLS=acme`，无需域名即可为服务器 IP 申请 Let's Encrypt 证书走 HTTPS，并自动续期。
+- **开箱即用的客户端订阅** — 提供 Clash/Mihomo 配置文件和一个按客户端自动协商格式的通用订阅，客户端只需导入一个 URL 即可连接使用；默认为服务器 IP 自动申请 Let's Encrypt 证书走 HTTPS（无需域名，自动续期；80 端口不通时自动退回 HTTP）。
 - **自动化自愈机制** — 服务器长期定时自检，监测服务状态并执行端到端 Reality 测试；在网络环境变化或检测到异常时，可自动重启服务、应对公网 IP 变更更新订阅文件、刷新中转上游参数或执行 fallback 切换。
 - **灵活的中转模式** — 支持 `客户端 → 中转节点 → 出口节点` 架构，有效隐藏真实出口节点，改善并稳定较差的直连链路。
 - **网络容错与下载优化** — 针对复杂网络环境优化。内置完善的重试与超时管控机制，并支持灵活配置自定义镜像源，在不稳定网络下依然能顺利安装与更新。
@@ -158,7 +158,7 @@ Reality）的模块化安装器和 CLI，提供一键部署、开箱即用的客
 
 > 详细指引参见[此处](docs/getting-started.md)
 
-在一台 Linux 服务器上，放行入站端口 `443` 和 `8080` TCP 流量，然后执行下面指令：
+在一台 Linux 服务器上，放行入站端口 `80`、`443` 和 `8080` TCP 流量，然后执行下面指令：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/vanillartwork/raylink/main/install.sh | sudo bash -s -- exit
@@ -177,10 +177,10 @@ sudo raylink exit --health-check  # 立即运行一次自检
 若要为现有的出口节点添加中继转发功能，请在中继服务器上运行以下命令：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/vanillartwork/raylink/main/install.sh | sudo env UPSTREAM_SUBSCRIPTION_URL='http://EXIT_IP:8080/sub/TOKEN' bash -s -- relay
+curl -fsSL https://raw.githubusercontent.com/vanillartwork/raylink/main/install.sh | sudo env UPSTREAM_SUBSCRIPTION_URL='https://EXIT_IP:8080/sub/TOKEN' bash -s -- relay
 ```
 
-> 请将示例中的 `http://EXIT_IP:8080/sub/TOKEN` 替换为您出口服务器上实际生成的 Universal 订阅链接。
+> 请将示例中的 `https://EXIT_IP:8080/sub/TOKEN` 替换为您出口服务器上实际生成的 Universal 订阅链接。
 
 ### 文档
 

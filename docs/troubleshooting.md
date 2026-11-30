@@ -177,10 +177,10 @@ sudo rm -rf /usr/local/lib/raylink /usr/local/bin/raylink
 sudo rm -f /usr/local/bin/xray
 ```
 
-## HTTPS subscription certificate (`SUB_TLS=acme`)
+## HTTPS subscription certificate
 
-Issuance or renewal fails almost always because TCP 80 is not reachable from
-the internet. Check:
+If the installer warned that it fell back to plain HTTP, or renewal fails, the
+cause is almost always that TCP 80 is not reachable from the internet. Check:
 
 ```bash
 sudo raylink doctor                       # certificate expiry, renew timer, port 80
@@ -190,5 +190,6 @@ sudo journalctl -u raylink-exit-cert-renew.service -n 50
 
 Open TCP 80 to `0.0.0.0/0` (and `::/0` on IPv6) in the cloud security group
 and in ufw/firewalld, then run `sudo raylink exit --renew-cert`
-(or `relay --renew-cert`). To go back to plain HTTP:
-`sudo env SUB_TLS=off raylink exit`.
+(or `relay --renew-cert`). After a fallback to HTTP, switch to HTTPS with
+`sudo env SUB_TLS=acme raylink exit` (the link changes to `https://`). To go
+back to plain HTTP: `sudo env SUB_TLS=off raylink exit`.

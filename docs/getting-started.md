@@ -40,7 +40,7 @@ t3.micro
 When creating the instance:
 
 - Create a new SSH key pair, or select an existing one (see [1.2](#12-create-an-ssh-key-pair)).
-- Allow inbound TCP ports `22`, `443`, and `8080` in the security group (see [1.3](#13-configure-the-firewall)).
+- Allow inbound TCP ports `22`, `80`, `443`, and `8080` in the security group (see [1.3](#13-configure-the-firewall)).
 - Assign a public IPv4 (or IPv6) address.
 
 Cloud providers usually provide the private key as a file to download once — keep it safe, as
@@ -78,21 +78,22 @@ TCP connections on the following ports:
 |---|---|---|
 | `22` | your IP | SSH login |
 | `443` | `0.0.0.0/0` (and `::/0` on IPv6) | the node itself |
-| `8080` | your IP if possible | HTTP subscription (optional) |
-| `80` | `0.0.0.0/0` (and `::/0` on IPv6) | only with `SUB_TLS=acme`: certificate validation for the HTTPS subscription |
+| `8080` | `0.0.0.0/0` (or only the IPs you share with) | subscription link |
+| `80` | `0.0.0.0/0` (and `::/0` on IPv6) | certificate validation for the HTTPS subscription |
 
 Notes:
 
-- **HTTPS subscription without a domain**: install with
-  `SUB_TLS=acme SUB_PORT=8443` to get a trusted Let's Encrypt certificate for
-  the server IP, renewed automatically. Open `8443` instead of `8080`, plus `80`.
-  See [configuration](configuration.md#https-subscription-without-a-domain).
+- **HTTPS subscription without a domain**: with TCP 80 open, the installer gets
+  a trusted Let's Encrypt certificate for the server IP and renews it
+  automatically, so the subscription link is `https://`. If 80 is closed it
+  falls back to `http://` and still completes. See
+  [configuration](configuration.md#https-subscription-without-a-domain).
 
 - **No UDP needed**: Xray VLESS Reality is built on the TCP transport protocol;
   opening UDP ports is unnecessary.
-- **Sensitive data protection**: Because HTTP subscription links contain your full
-  client config, restrict access to port `8080` to your trusted IP ranges, or
-  disable subscription hosting entirely after initial client setup.
+- **Sensitive data protection**: Subscription links contain your full client
+  config. Share them only with people you trust; if you do not need to share,
+  restrict port `8080` to your own IP ranges.
 - **Relay configuration**: In a relay architecture, the exit node only needs to
   open its proxy port (default `443`) to the relay node's IP address — see
   [relay](relay.md).
@@ -156,7 +157,7 @@ before sending it to the exit node, securing and stabilizing the connection path
 secondary (relay) server:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/vanillartwork/raylink/main/install.sh | sudo env UPSTREAM_SUBSCRIPTION_URL='http://203.0.113.10:8080/sub/TOKEN' bash -s -- relay
+curl -fsSL https://raw.githubusercontent.com/vanillartwork/raylink/main/install.sh | sudo env UPSTREAM_SUBSCRIPTION_URL='https://203.0.113.10:8080/sub/TOKEN' bash -s -- relay
 ```
 
 > [!NOTE]
@@ -170,13 +171,14 @@ The installer serves three link types. Use the one your client supports (see [Ap
 
 | Link | Endpoint |
 |---|---|
-| **Universal Subscription URL** | `http://SERVER:8080/sub/TOKEN` |
-| **Clash Subscription URL** | `http://SERVER:8080/sub/TOKEN/clash.yaml` |
+| **Universal Subscription URL** | `https://SERVER:8080/sub/TOKEN` |
+| **Clash Subscription URL** | `https://SERVER:8080/sub/TOKEN/clash.yaml` |
 | **Direct VLESS Link** | `vless://…` |
 
 The Universal URL detects Clash-family clients by their User-Agent and serves
 them the Clash YAML, so in most cases sharing that one link is enough.
-When HTTP subscription is enabled, the installer prints the two subscription
+(`http://` instead of `https://` if the certificate could not be obtained.)
+When subscription hosting is enabled, the installer prints the two subscription
 URLs; when it is disabled, it prints the Direct VLESS Link instead.
 
 For Clash/Mihomo clients: import the Clash Subscription URL, select your node
@@ -317,6 +319,7 @@ sudo ufw status
 If the output starts with `Status: active`, allow the ports:
 
 ```bash
+sudo ufw allow 80/tcp
 sudo ufw allow 443/tcp
 sudo ufw allow 8080/tcp
 sudo ufw reload
@@ -331,6 +334,7 @@ sudo systemctl is-active firewalld
 If the output is `active`, allow the ports and reload:
 
 ```bash
+sudo firewall-cmd --permanent --add-port=80/tcp
 sudo firewall-cmd --permanent --add-port=443/tcp
 sudo firewall-cmd --permanent --add-port=8080/tcp
 sudo firewall-cmd --reload
@@ -393,7 +397,7 @@ Below is a list of recommended mainstream clients categorized by operating syste
 在控制台创建实例时的关键设置：
 
 - 新建或选择一个 SSH 密钥对（详见 [1.2](#12-创建-ssh-密钥对)）。
-- 在关联的安全组中放行入站 TCP 端口 `22`、`443` 和 `8080`（详见 [1.3](#13-配置防火墙)）。
+- 在关联的安全组中放行入站 TCP 端口 `22`、`80`、`443` 和 `8080`（详见 [1.3](#13-配置防火墙)）。
 - 关联或分配一个公网 IPv4（或 IPv6）地址。
 
 > [!IMPORTANT]
@@ -423,12 +427,15 @@ SSH 服务采用非对称加密方式进行身份验证。它由一对密钥组�
 |---|---|---|
 | `22` | 仅限您的本地 IP | 安全 SSH 远程登录 |
 | `443` | `0.0.0.0/0` (IPv6 为 `::/0`) | Xray Reality 服务端口 |
-| `8080` | 建议仅限您的本地 IP | HTTP 订阅文件分发服务 (可选) |
+| `8080` | `0.0.0.0/0`（或仅限您要分享的对象的 IP） | 订阅链接 |
+| `80` | `0.0.0.0/0` (IPv6 为 `::/0`) | HTTPS 订阅的证书验证 |
 
 配置要点：
 
+- **无需域名的 HTTPS 订阅**：放行 80 端口后，安装程序会为服务器 IP 自动申请 Let's Encrypt 受信任证书并自动续期，订阅链接为 `https://`。若 80 端口不通，会自动退回 `http://`，安装照常完成。详见 [configuration](configuration.md#https-subscription-without-a-domain)。
+
 - **无需启用 UDP**：Xray VLESS Reality 基于 TCP 传输协议，因此防火墙仅需放行 TCP 流量。
-- **敏感信息防护**：由于 HTTP 订阅链接中包含节点的完整连接配置，建议将 `8080` 端口的源 IP 限制为您自己的 IP，或在客户端成功导入订阅后，在控制台中关闭该端口。
+- **敏感信息防护**：订阅链接中包含节点的完整连接配置，请只分享给信任的人；如无需分享，可将 `8080` 端口的源 IP 限制为您自己的 IP。
 - **中转（Relay）模式配置**：在中转架构下，出口节点只需向中转节点的公网 IP 开放代理端口（默认 `443`），具体配置请参考 [relay](relay.md)。
 
 > [!WARNING]
@@ -478,7 +485,7 @@ curl -fsSL https://raw.githubusercontent.com/vanillartwork/raylink/main/install.
 **中转节点**用于将客户端的连接中继转发至后端的出口节点（数据流向：`客户端 → 中转节点 → 出口节点 → 目标互联网`）。请先完成出口节点的部署，并获取其 **Universal Subscription URL**，然后在第二台服务器（中转服务器）上运行以下命令：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/vanillartwork/raylink/main/install.sh | sudo env UPSTREAM_SUBSCRIPTION_URL='http://203.0.113.10:8080/sub/TOKEN' bash -s -- relay
+curl -fsSL https://raw.githubusercontent.com/vanillartwork/raylink/main/install.sh | sudo env UPSTREAM_SUBSCRIPTION_URL='https://203.0.113.10:8080/sub/TOKEN' bash -s -- relay
 ```
 
 > [!NOTE]
@@ -490,11 +497,13 @@ curl -fsSL https://raw.githubusercontent.com/vanillartwork/raylink/main/install.
 
 | 订阅链接类型 | 链接形式 |
 |---|---|
-| **Universal Subscription URL** | `http://SERVER:8080/sub/TOKEN` |
-| **Clash Subscription URL** | `http://SERVER:8080/sub/TOKEN/clash.yaml` |
+| **Universal Subscription URL** | `https://SERVER:8080/sub/TOKEN` |
+| **Clash Subscription URL** | `https://SERVER:8080/sub/TOKEN/clash.yaml` |
 | **Direct VLESS Link** | `vless://…` |
 
-- **启用 HTTP 订阅时**：部署程序将同时提供 **Universal** 和 **Clash** 订阅链接；
+Universal 链接会根据客户端 User-Agent 自动返回对应格式（Clash 系客户端得到 Clash 配置，其他客户端得到 VLESS 订阅），大多数情况下分享这一条即可。若证书未能申请成功，链接为 `http://` 而非 `https://`。
+
+- **启用订阅时**：部署程序将同时提供 **Universal** 和 **Clash** 订阅链接；
 - **禁用 HTTP 订阅时**：程序将仅输出 **VLESS** 链接。
 
 对于 Clash/Mihomo 系列客户端，导入 Clash 订阅链接后，请在代理组中将 `GLOBAL` 设置为您所部署的节点，并开启系统代理（System Proxy）或 TUN 模式。
@@ -623,6 +632,7 @@ sudo ufw status
 如果输出内容为 `Status: active`，说明防火墙已在运行，请执行以下指令放行代理及订阅服务的 TCP 端口：
 
 ```bash
+sudo ufw allow 80/tcp
 sudo ufw allow 443/tcp
 sudo ufw allow 8080/tcp
 sudo ufw reload
@@ -639,6 +649,7 @@ sudo systemctl is-active firewalld
 如果输出结果为 `active`，请通过以下指令允许相关 TCP 端口通过并热重载防火墙：
 
 ```bash
+sudo firewall-cmd --permanent --add-port=80/tcp
 sudo firewall-cmd --permanent --add-port=443/tcp
 sudo firewall-cmd --permanent --add-port=8080/tcp
 sudo firewall-cmd --reload

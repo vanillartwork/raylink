@@ -54,9 +54,8 @@ curl -fsSL https://raw.githubusercontent.com/vanillartwork/raylink/main/install.
   | sudo env UPSTREAM_SUBSCRIPTION_URL='http://EXIT_IP:8080/sub/TOKEN' bash -s -- relay
 ```
 
-If the exit serves its subscription over HTTPS (`SUB_TLS=acme`), use its
-`https://EXIT_IP:8443/sub/TOKEN` URL here; the relay verifies the certificate
-normally. An IPv6 exit works too: `http://[2001:db8::1]:8080/sub/TOKEN`.
+Use the URL exactly as the exit printed it: `https://` (the default when the
+exit got a certificate; the relay verifies it normally) or `http://`. An IPv6 exit works too: `http://[2001:db8::1]:8080/sub/TOKEN`.
 
 Exit VLESS link:
 
