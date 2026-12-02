@@ -27,6 +27,17 @@ ${NGINX_TLS_BLOCK}    server_name _;
     # nginx access logs. Errors are still logged to the default error_log.
     access_log off;
 
+    # Probes get nothing back: wrong paths, denied files and plain-HTTP
+    # requests to the HTTPS port (497) close the connection without any
+    # nginx page.
+    error_page 403 404 497 = @raylink_drop;
+    location @raylink_drop {
+        return 444;
+    }
+
+    # Tolerate a trailing slash pasted after the token: /sub/{TOKEN}/
+    rewrite "^(/sub/[A-Za-z0-9_-]{24,128})/+$" $1 last;
+
     # /sub/{TOKEN} -> /sub/{TOKEN}/clash.yaml for Clash-family clients,
     #                 /sub/{TOKEN}/vless otherwise.
     location ~ "^/sub/[A-Za-z0-9_-]{24,128}$" {
@@ -37,10 +48,11 @@ ${NGINX_TLS_BLOCK}    server_name _;
         limit_req zone=${SUB_LIMIT_ZONE} burst=${SUB_RATE_BURST} nodelay;
         try_files $uri/vless =404;
         default_type application/octet-stream;
-        add_header Content-Disposition 'attachment; filename="sub.txt"' always;
+        add_header Content-Disposition "attachment; filename=\"sub.txt\"; filename*=UTF-8''${SUB_PROFILE_FILENAME}" always;
         add_header X-Content-Type-Options nosniff always;
         add_header Cache-Control "no-store" always;
         add_header profile-update-interval 24 always;
+        add_header profile-title "base64:${SUB_PROFILE_TITLE_B64}" always;
     }
 
     # Clash YAML endpoint.
@@ -48,9 +60,11 @@ ${NGINX_TLS_BLOCK}    server_name _;
         limit_req zone=${SUB_LIMIT_ZONE} burst=${SUB_RATE_BURST} nodelay;
         try_files $uri =404;
         default_type text/plain;
+        add_header Content-Disposition "attachment; filename=\"clash.yaml\"; filename*=UTF-8''${SUB_PROFILE_FILENAME}" always;
         add_header X-Content-Type-Options nosniff always;
         add_header Cache-Control "no-store" always;
         add_header profile-update-interval 24 always;
+        add_header profile-title "base64:${SUB_PROFILE_TITLE_B64}" always;
     }
 
     # Legacy URI-list endpoint.
@@ -58,10 +72,11 @@ ${NGINX_TLS_BLOCK}    server_name _;
         limit_req zone=${SUB_LIMIT_ZONE} burst=${SUB_RATE_BURST} nodelay;
         try_files $uri =404;
         default_type application/octet-stream;
-        add_header Content-Disposition 'attachment; filename="vless-sub.txt"' always;
+        add_header Content-Disposition "attachment; filename=\"vless-sub.txt\"; filename*=UTF-8''${SUB_PROFILE_FILENAME}" always;
         add_header X-Content-Type-Options nosniff always;
         add_header Cache-Control "no-store" always;
         add_header profile-update-interval 24 always;
+        add_header profile-title "base64:${SUB_PROFILE_TITLE_B64}" always;
     }
 
     # Browser-readable URI-list alias.
@@ -72,6 +87,7 @@ ${NGINX_TLS_BLOCK}    server_name _;
         add_header X-Content-Type-Options nosniff always;
         add_header Cache-Control "no-store" always;
         add_header profile-update-interval 24 always;
+        add_header profile-title "base64:${SUB_PROFILE_TITLE_B64}" always;
     }
 
     # Block hidden files.
@@ -80,6 +96,6 @@ ${NGINX_TLS_BLOCK}    server_name _;
     }
 
     location / {
-        return 404;
+        return 444;
     }
 }

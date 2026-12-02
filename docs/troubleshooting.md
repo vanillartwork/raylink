@@ -172,7 +172,7 @@ sudo rm -f /etc/nginx/sites-enabled/cloud-xray-exit-subscription
 sudo rm -f /etc/nginx/sites-available/cloud-xray-exit-subscription
 sudo systemctl reload nginx || true
 
-sudo rm -rf /usr/local/lib/raylink /usr/local/bin/raylink
+sudo rm -rf /usr/local/lib/raylink /usr/local/bin/raylink /var/lib/raylink
 # Remove the Xray binary only if nothing else uses it:
 sudo rm -f /usr/local/bin/xray
 ```

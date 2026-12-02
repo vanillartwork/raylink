@@ -166,13 +166,16 @@ prepare_subscription_tls() {
   SUB_SCHEME="https"
   mkdir -p "${ACME_WEBROOT}/.well-known/acme-challenge"
   chmod 755 "${ACME_WEBROOT}" "${ACME_WEBROOT}/.well-known" "${ACME_WEBROOT}/.well-known/acme-challenge"
+  _sub_tls_migrate_legacy_webroot
   _sub_tls_ensure_placeholder_cert
 
-  # The subscription listener itself gets " ssl" in configure_subscription.
-  if [ "${PUBLIC_IP_FAMILY:-4}" = 6 ]; then
-    acme_listen="listen [::]:80;"
-  else
-    acme_listen="listen 80;"
+  # Listen on both stacks whenever the host has IPv6: Let's Encrypt tries
+  # IPv6 first for a PUBLIC_HOST with an AAAA record, and would otherwise hit
+  # the distro's default [::]:80 site and get a 404. (The subscription
+  # listener itself gets " ssl" in configure_subscription.)
+  acme_listen="listen 80;"
+  if _host_has_ipv6; then
+    acme_listen+=$'\n    listen [::]:80;'
   fi
   # The challenge request carries Host: <identifier> (IPv6 in brackets).
   # Matching it by exact name lets this block coexist with the distro's
@@ -198,11 +201,30 @@ prepare_subscription_tls() {
     "        default_type text/plain;" \
     "    }" \
     "" \
+    "    # Anything else: close the connection without a response page." \
     "    location / {" \
-    "        return 404;" \
+    "        return 444;" \
     "    }" \
     "}" \
     ""
+}
+
+_host_has_ipv6() {
+  [ -f /proc/net/if_inet6 ]
+}
+
+# Older installs used a per-role webroot (${INSTALL_DIR}/acme-webroot). acme.sh
+# remembers the webroot it issued with, so point the old path at the shared
+# one instead of leaving renewals writing into a directory nginx no longer
+# serves.
+_sub_tls_migrate_legacy_webroot() {
+  local legacy="${INSTALL_DIR:-}/acme-webroot"
+  [ -n "${INSTALL_DIR:-}" ] || return 0
+  [ "${legacy}" != "${ACME_WEBROOT}" ] || return 0
+  if [ -d "${legacy}" ] && [ ! -L "${legacy}" ]; then
+    rm -rf "${legacy}"
+    ln -s "${ACME_WEBROOT}" "${legacy}"
+  fi
 }
 
 # Issue (or re-issue) the certificate when needed. Requires nginx to already

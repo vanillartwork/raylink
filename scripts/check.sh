@@ -86,10 +86,15 @@ if command -v envsubst >/dev/null 2>&1 && [ -n "${PYTHON}" ]; then
 
     # shellcheck source=/dev/null
     . "${SRC_DIR}/lib/subscription_tls.sh"
+    # shellcheck source=/dev/null
+    . "${SRC_DIR}/lib/subscription.sh"
+    # A name with quotes, spaces, '#' and non-ASCII must stay header-safe.
+    NODE_NAME="Bob's \"node\" #1 节点"
     render_nginx_site() {
+      set_subscription_profile_name
       render_template "${RAYLINK_TEMPLATES}/nginx/subscription.conf.tmpl" \
         SUB_LIMIT_ZONE SUB_RATE_LIMIT NGINX_ACME_BLOCK NGINX_LISTEN_DIRECTIVE NGINX_TLS_BLOCK \
-        SUB_ROOT SUB_RATE_BURST > "${tmp}"
+        SUB_ROOT SUB_RATE_BURST SUB_PROFILE_FILENAME SUB_PROFILE_TITLE_B64 > "${tmp}"
     }
 
     ENABLE_SUBSCRIPTION=true SUB_TLS=off
@@ -98,6 +103,28 @@ if command -v envsubst >/dev/null 2>&1 && [ -n "${PYTHON}" ]; then
       && [ "$(grep -c '^server {' "${tmp}")" -eq 1 ] && ! grep -q 'ssl' "${tmp}" \
       && [ "$(grep -c "server_tokens off;" "${tmp}")" -eq 1 ]
     report $? "nginx site (plain HTTP) renders and keeps nginx \$variables"
+
+    want_b64="$(printf '%s' "${NODE_NAME}" | base64_one_line)"
+    grep -qF "profile-title \"base64:${want_b64}\"" "${tmp}" \
+      && grep -qF "filename*=UTF-8''Bob%27s%20%22node%22%20%231%20%E8%8A%82%E7%82%B9" "${tmp}" \
+      && ! grep -qF "Bob's" "${tmp}"
+    report $? "nginx profile-title / filename* headers carry an escaped NODE_NAME"
+    grep -qF 'rewrite "^(/sub/[A-Za-z0-9_-]{24,128})/+$" $1 last;' "${tmp}" \
+      && grep -qF 'error_page 403 404 497 = @raylink_drop;' "${tmp}" \
+      && ! grep -q 'return 404' "${tmp}"
+    report $? "nginx accepts a trailing slash and silently drops probes"
+
+    ok_v6=0
+    while read -r in out; do
+      [ "$(canonical_ipv6 "${in}")" = "${out}" ] || { echo "    canonical_ipv6 ${in} -> $(canonical_ipv6 "${in}") (want ${out})"; ok_v6=1; }
+    done <<'V6'
+2001:DB8:0:0:0:0:0:01 2001:db8::1
+2001:0db8:0000:0000:0001:0000:0000:0001 2001:db8::1:0:0:1
+2001:db8:0:1:1:1:1:1 2001:db8:0:1:1:1:1:1
+2606:4700:4700::1111 2606:4700:4700::1111
+2001:db8:: 2001:db8::
+V6
+    report "${ok_v6}" "IPv6 addresses are normalized to RFC 5952 form"
 
     tls_tmp="$(mktemp -d)"
     SUB_TLS=acme SUB_PORT=8443 ACME_WEBROOT="${tls_tmp}/web" SUB_TLS_DIR="${tls_tmp}/tls"
@@ -111,6 +138,8 @@ if command -v envsubst >/dev/null 2>&1 && [ -n "${PYTHON}" ]; then
         && grep -q 'ssl_certificate_key' "${tmp}" \
         && grep -qF "${want}" "${tmp}" \
         && grep -q 'acme-challenge' "${tmp}" \
+        && grep -qx '    listen 80;' "${tmp}" \
+        && { ! _host_has_ipv6 || grep -qx '    listen \[::\]:80;' "${tmp}"; } \
         && [ "$(grep -c '^server {' "${tmp}")" -eq 2 ] \
         && [ "$(grep -c "server_tokens off;" "${tmp}")" -eq 2 ]
       report $? "nginx site (HTTPS, IPv${fam}) renders ACME + TLS blocks"
@@ -131,8 +160,8 @@ if command -v envsubst >/dev/null 2>&1 && [ -n "${PYTHON}" ]; then
     ( SUB_TLS=acme SUB_PORT=80; prepare_subscription_tls >/dev/null 2>&1 ); [ $? -ne 0 ]
     report $? "SUB_TLS=acme refuses SUB_PORT=80"
     for f in "${SRC_DIR}"/defaults/exit.env "${SRC_DIR}"/defaults/relay.env; do
-      grep -q '^: "${SUB_TLS:=auto}"' "${f}"
-      report $? "$(basename "${f}") defaults SUB_TLS to auto"
+      grep -q '^: "${SUB_TLS:=auto}"' "${f}" && grep -q '^: "${ACME_WEBROOT:=/var/lib/raylink/acme-webroot}"' "${f}"
+      report $? "$(basename "${f}") defaults: SUB_TLS=auto, shared ACME webroot"
     done
     rm -rf "${tls_tmp}"
     for unit in cert-renew.service cert-renew.timer; do

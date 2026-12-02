@@ -84,8 +84,25 @@ _dr_config_drift() {
   rm -f "${tmp}"
 }
 
+# The health check env file (sourced before doctor/info) does not exist when
+# ENABLE_HEALTHCHECK_TIMER=false, which would leave PORT / SUB_PORT / SUB_TLS
+# at their defaults. Read what the node actually uses from its own files.
+_dr_load_saved_state() {
+  local v
+  if [ -f "${SUB_ENV_FILE}" ]; then
+    v="$(load_kv_file_var "${SUB_ENV_FILE}" SUB_PORT 2>/dev/null || true)"; [ -n "${v}" ] && SUB_PORT="${v}"
+    v="$(load_kv_file_var "${SUB_ENV_FILE}" SUB_TLS 2>/dev/null || true)";  [ -n "${v}" ] && SUB_TLS="${v}"
+  fi
+  if [ -r "${XRAY_CONFIG}" ] && command -v jq >/dev/null 2>&1; then
+    v="$(jq -r '.inbounds[0].port // empty' "${XRAY_CONFIG}" 2>/dev/null || true)"
+    printf '%s' "${v}" | grep -Eq '^[0-9]+$' && PORT="${v}"
+  fi
+  return 0
+}
+
 run_doctor() {
   require_root
+  _dr_load_saved_state
   echo "RayLink ${RAYLINK_VERSION:-} — ${NODE_ROLE} node doctor"
   echo ""
   DR_FAIL=0
@@ -110,11 +127,6 @@ run_doctor() {
     else _fail "nginx not running"; _fix "sudo systemctl start nginx"; fi
     if _dr_port_listening "${SUB_PORT}"; then _ok "Subscription port ${SUB_PORT} listening"
     else _fail "Subscription port ${SUB_PORT} not listening"; fi
-    # subscription.env holds the mode actually in use (the health check env
-    # file is absent when its timer is disabled).
-    local saved_tls
-    saved_tls="$(load_kv_file_var "${SUB_ENV_FILE}" SUB_TLS 2>/dev/null || true)"
-    [ -n "${saved_tls}" ] && SUB_TLS="${saved_tls}"
     # Only a resolved "acme" means a certificate is expected; an unresolved
     # "auto" (node installed before HTTPS existed) is still plain HTTP.
     if [ "$(sub_tls_mode)" = acme ]; then
@@ -180,6 +192,7 @@ _info_url() {
 
 run_info() {
   require_root
+  _dr_load_saved_state
   local uuid sub_uni sub_clash sub_token upstream_addr upstream_port
   uuid="$(load_kv_file_var "${REALITY_ENV_FILE}" UUID)"
   if [ -f "${SUB_ENV_FILE}" ]; then

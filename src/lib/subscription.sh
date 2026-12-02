@@ -174,7 +174,8 @@ _apply_subscription_site() {
     NGINX_LISTEN_DIRECTIVE="listen ${SUB_PORT}${listen_ssl};"
   fi
 
-  render_template "${RAYLINK_TEMPLATES}/nginx/subscription.conf.tmpl"     SUB_LIMIT_ZONE SUB_RATE_LIMIT NGINX_ACME_BLOCK NGINX_LISTEN_DIRECTIVE NGINX_TLS_BLOCK SUB_ROOT SUB_RATE_BURST     > "${tmp_nginx_site}"
+  set_subscription_profile_name
+  render_template "${RAYLINK_TEMPLATES}/nginx/subscription.conf.tmpl"     SUB_LIMIT_ZONE SUB_RATE_LIMIT NGINX_ACME_BLOCK NGINX_LISTEN_DIRECTIVE NGINX_TLS_BLOCK SUB_ROOT SUB_RATE_BURST     SUB_PROFILE_FILENAME SUB_PROFILE_TITLE_B64     > "${tmp_nginx_site}"
 
   if [ ! -f "${NGINX_SITE}" ] || ! cmp -s "${tmp_nginx_site}" "${NGINX_SITE}"; then
     install -m 644 "${tmp_nginx_site}" "${NGINX_SITE}"
@@ -198,6 +199,16 @@ _apply_subscription_site() {
   else
     echo "nginx subscription site unchanged; skip reload."
   fi
+}
+
+# Profile name clients show after import: profile-title (base64, so any
+# NODE_NAME is safe in the header) and an RFC 5987 Content-Disposition
+# filename. Both encodings contain only characters that are safe inside a
+# double-quoted nginx string.
+set_subscription_profile_name() {
+  local name="${NODE_NAME:-RayLink}"
+  SUB_PROFILE_TITLE_B64="$(printf '%s' "${name}" | base64_one_line)"
+  SUB_PROFILE_FILENAME="$(urlencode "${name}")"
 }
 
 _write_subscription_env() {

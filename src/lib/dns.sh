@@ -149,6 +149,12 @@ detect_public_ip_and_resolve_dns() {
     fi
   fi
 
+  # One spelling of an IPv6 address everywhere (links, nginx server_name, the
+  # certificate identifier), matching what Let's Encrypt sends as Host.
+  if [ "${PUBLIC_IP_FAMILY}" = 6 ] && [ -n "${PUBLIC_IP}" ]; then
+    PUBLIC_IP="$(canonical_ipv6 "${PUBLIC_IP}")"
+  fi
+
   # Client-facing hosts. A PUBLIC_HOST domain overrides the IP literal.
   if [ -n "${host_override}" ]; then
     PUBLIC_CLASH_HOST="${host_override}"

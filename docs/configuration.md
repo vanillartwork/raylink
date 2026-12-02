@@ -103,7 +103,8 @@ and serves the subscription over plain HTTP as before.
 | `SUB_TLS_RENEW_DAYS` | `3` | Days after issuance before an IP certificate is renewed |
 | `ACME_SH_REF` | `master` | acme.sh branch/tag to download |
 | `ACME_SH_DOWNLOAD_URL` | _(empty)_ | Direct acme.sh tarball URL (skips GitHub; `GITHUB_URL_PREFIX` also applies) |
-| `ACME_HOME` / `ACME_WEBROOT` / `SUB_TLS_DIR` | under `INSTALL_DIR` | acme.sh home, challenge webroot, installed cert/key |
+| `ACME_HOME` / `SUB_TLS_DIR` | under `INSTALL_DIR` | acme.sh home, installed cert/key |
+| `ACME_WEBROOT` | `/var/lib/raylink/acme-webroot` | Challenge webroot, shared by exit and relay on one host |
 
 How it works:
 

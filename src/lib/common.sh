@@ -127,6 +127,60 @@ detect_public_ipv6() {
   return 1
 }
 
+# Rewrite an IPv6 literal in RFC 5952 canonical form (lowercase, no leading
+# zeros, longest run of 2+ zero groups as "::"), which is also how Let's
+# Encrypt and most clients print it. e.g. 2001:DB8:0:0:0:0:0:01 -> 2001:db8::1
+# Input that is not a plain 8-group IPv6 address is returned unchanged.
+canonical_ipv6() {
+  local ip="${1:-}" head tail i n
+  local -a h=() t=() g=()
+  ip="${ip%%%*}"
+  ip="$(printf '%s' "${ip}" | tr 'A-F' 'a-f')"
+  printf '%s' "${ip}" | grep -Eq '^[0-9a-f:]+$' || { printf '%s' "$1"; return 0; }
+
+  if [[ "${ip}" == *::* ]]; then
+    head="${ip%%::*}"
+    tail="${ip#*::}"
+    [ -n "${head}" ] && IFS=: read -r -a h <<< "${head}"
+    [ -n "${tail}" ] && IFS=: read -r -a t <<< "${tail}"
+    n=$((8 - ${#h[@]} - ${#t[@]}))
+    [ "${n}" -ge 1 ] || { printf '%s' "$1"; return 0; }
+    g=("${h[@]}")
+    for ((i = 0; i < n; i++)); do g+=(0); done
+    g+=("${t[@]}")
+  else
+    IFS=: read -r -a g <<< "${ip}"
+  fi
+  [ "${#g[@]}" -eq 8 ] || { printf '%s' "$1"; return 0; }
+  for i in "${!g[@]}"; do
+    [ -n "${g[i]}" ] && [ "${#g[i]}" -le 4 ] || { printf '%s' "$1"; return 0; }
+    g[i]="$(printf '%x' "$((16#${g[i]}))")"
+  done
+
+  # Longest run of zero groups (first one wins a tie); only runs of 2+.
+  local best=-1 best_len=0 cur=-1 cur_len=0
+  for ((i = 0; i < 8; i++)); do
+    if [ "${g[i]}" = 0 ]; then
+      [ "${cur}" -lt 0 ] && { cur="${i}"; cur_len=0; }
+      cur_len=$((cur_len + 1))
+      if [ "${cur_len}" -gt "${best_len}" ]; then best="${cur}"; best_len="${cur_len}"; fi
+    else
+      cur=-1
+    fi
+  done
+
+  local out="" sep=""
+  if [ "${best_len}" -ge 2 ]; then
+    for ((i = 0; i < best; i++)); do out+="${sep}${g[i]}"; sep=":"; done
+    out+="::"
+    sep=""
+    for ((i = best + best_len; i < 8; i++)); do out+="${sep}${g[i]}"; sep=":"; done
+  else
+    for ((i = 0; i < 8; i++)); do out+="${sep}${g[i]}"; sep=":"; done
+  fi
+  printf '%s' "${out}"
+}
+
 # Bracket an IPv6 literal for use in a URI/URL authority; leave IPv4 and
 # hostnames untouched. e.g. 2001:db8::1 -> [2001:db8::1]; 1.2.3.4 -> 1.2.3.4
 format_host_for_uri() {
