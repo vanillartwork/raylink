@@ -66,6 +66,14 @@ write_relay_healthcheck_env_file() {
     SUB_TLS_RENEW_DAYS "${SUB_TLS_RENEW_DAYS}"
     CERT_RENEW_SERVICE_NAME "${CERT_RENEW_SERVICE_NAME}"
     CERT_RENEW_TIMER_NAME "${CERT_RENEW_TIMER_NAME}"
+    ENABLE_TRAFFIC_STATS "${ENABLE_TRAFFIC_STATS}"
+    XRAY_API_LISTEN "${XRAY_API_LISTEN}"
+    PRIMARY_USER_NAME "${PRIMARY_USER_NAME}"
+    USERS_DB "${USERS_DB}"
+    USERS_ENV_FILE "${USERS_ENV_FILE}"
+    SUB_USERINFO_FILE "${SUB_USERINFO_FILE}"
+    TRAFFIC_SERVICE_NAME "${TRAFFIC_SERVICE_NAME}"
+    TRAFFIC_TIMER_NAME "${TRAFFIC_TIMER_NAME}"
   )
   [ -n "${LISTEN_ADDRESS_WAS_SET:-}" ] && kv+=( LISTEN_ADDRESS "${LISTEN_ADDRESS}" )
   [ -n "${PUBLIC_IP_WAS_SET:-}" ] && kv+=( PUBLIC_IP "${PUBLIC_IP}" )
@@ -221,6 +229,7 @@ run_relay_full_install() {
 
   echo "[13/13] Configuring periodic relay health check..."
   install_healthcheck_timer
+  install_traffic_timer
 
   echo ""
   echo "=========================================="
@@ -281,6 +290,14 @@ relay_main() {
 
   local mode="install"
   local arg
+  local -a user_args=()
+  # `raylink <role> user ...` (also reached via `raylink user ...`).
+  if [ "${1:-}" = user ] || [ "${1:-}" = users ]; then
+    mode="user"
+    shift
+    user_args=("$@")
+    set --
+  fi
   for arg in "$@"; do
     case "${arg}" in
       --health-check|--healthcheck|healthcheck) mode="health" ;;
@@ -304,12 +321,19 @@ relay_main() {
   XRAY_CONFIG_WRITER="write_relay_xray_config"
   XRAY_CONFIG_RENDERER="render_relay_xray_config"
   HEALTHCHECK_ENV_WRITER="write_relay_healthcheck_env_file"
+  # Used by `raylink user primary` to regenerate every output.
+  HEALTHCHECK_RUNNER="run_relay_healthcheck_mode"
 
   RAYLINK_MODE="${mode}"
 
   case "${mode}" in
     health) run_relay_healthcheck_mode ;;
     renew-cert) run_cert_renew_mode ;;
+    user)
+      # shellcheck source=/dev/null
+      [ -f "${HEALTHCHECK_ENV_FILE}" ] && . "${HEALTHCHECK_ENV_FILE}"
+      run_user_command "${user_args[@]}"
+      ;;
     doctor|info)
       # shellcheck source=/dev/null
       [ -f "${HEALTHCHECK_ENV_FILE}" ] && . "${HEALTHCHECK_ENV_FILE}"

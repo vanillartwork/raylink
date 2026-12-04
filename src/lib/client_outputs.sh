@@ -79,6 +79,11 @@ Reality check log: ${REALITY_CHECK_LOG}
 VLESS link (direct import / troubleshooting):
 ${VLESS_URI}
 
+Users:
+The links in this file belong to the primary user. Add people with their own
+link, traffic counter and quota: sudo raylink user add NAME [--quota 100G]
+(list: sudo raylink user list; help: sudo raylink user help)
+
 Files:
 ${INFO_FILE}
 ${CLASH_FILE}
@@ -142,6 +147,7 @@ sync_client_outputs() {
   write_clash_config
   assemble_vless_uri
   write_uri_list_sub
+  users_sync_primary
 
   SUBSCRIPTION_URL_UNIVERSAL=""
   SUBSCRIPTION_URL_CLASH=""

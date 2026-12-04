@@ -102,6 +102,7 @@ run_full_install() {
 
   echo "[12/12] Configuring periodic health check..."
   install_healthcheck_timer
+  install_traffic_timer
 
   echo ""
   echo "=========================================="
@@ -143,6 +144,14 @@ exit_main() {
 
   local mode="install"
   local arg
+  local -a user_args=()
+  # `raylink <role> user ...` (also reached via `raylink user ...`).
+  if [ "${1:-}" = user ] || [ "${1:-}" = users ]; then
+    mode="user"
+    shift
+    user_args=("$@")
+    set --
+  fi
   for arg in "$@"; do
     case "${arg}" in
       --health-check|--healthcheck|healthcheck) mode="health" ;;
@@ -165,12 +174,19 @@ exit_main() {
 
   # Config-render hook (used by the doctor drift check).
   XRAY_CONFIG_RENDERER="render_exit_xray_config"
+  # Used by `raylink user primary` to regenerate every output.
+  HEALTHCHECK_RUNNER="run_healthcheck_mode"
 
   RAYLINK_MODE="${mode}"
 
   case "${mode}" in
     health) run_healthcheck_mode ;;
     renew-cert) run_cert_renew_mode ;;
+    user)
+      # shellcheck source=/dev/null
+      [ -f "${HEALTHCHECK_ENV_FILE}" ] && . "${HEALTHCHECK_ENV_FILE}"
+      run_user_command "${user_args[@]}"
+      ;;
     doctor|info)
       # Load install-time settings (TFO, metrics, pinned addresses) so the
       # drift comparison and info reflect how the node was actually built.

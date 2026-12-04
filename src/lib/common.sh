@@ -298,6 +298,21 @@ write_kv_env_file() {
   chmod 600 "${file}"
 }
 
+# Set one KEY in a key=value file written by write_kv_env_file, keeping the
+# other keys. Same quoting rules as write_kv_env_file.
+set_kv_file_var() {
+  local file="$1" key="$2" value="$3" tmp escaped
+  value="${value//$'\n'/ }"
+  escaped=${value//\'/\'\\\'\'}
+  tmp="$(mktemp "${file}.XXXXXX")"
+  if [ -f "${file}" ]; then
+    grep -v "^${key}=" "${file}" > "${tmp}" || true
+  fi
+  printf "%s='%s'\n" "${key}" "${escaped}" >> "${tmp}"
+  chmod 600 "${tmp}"
+  mv -f "${tmp}" "${file}"
+}
+
 validate_port_number() {
   local name="$1"
   local value="$2"

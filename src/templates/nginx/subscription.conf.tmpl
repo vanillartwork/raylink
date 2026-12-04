@@ -1,6 +1,10 @@
 # Managed nginx site; overwritten only when content changes.
 limit_req_zone $binary_remote_addr zone=${SUB_LIMIT_ZONE}:10m rate=${SUB_RATE_LIMIT};
 
+# Per-user "subscription-userinfo" values (used / total traffic), rewritten by
+# the RayLink traffic timer. An empty value means the header is not sent.
+include ${SUB_USERINFO_FILE};
+
 # Universal URL format negotiation by User-Agent. Clash-family clients
 # (Clash Verge, Mihomo Party, FlClash, Stash, Clash Meta for Android, ...) get
 # the Clash YAML; everything else (v2rayN/NG, Shadowrocket, Hiddify, and curl
@@ -53,6 +57,7 @@ ${NGINX_TLS_BLOCK}    server_name _;
         add_header Cache-Control "no-store" always;
         add_header profile-update-interval 24 always;
         add_header profile-title "base64:${SUB_PROFILE_TITLE_B64}" always;
+        add_header subscription-userinfo $${SUB_LIMIT_ZONE}_userinfo always;
     }
 
     # Clash YAML endpoint.
@@ -65,6 +70,7 @@ ${NGINX_TLS_BLOCK}    server_name _;
         add_header Cache-Control "no-store" always;
         add_header profile-update-interval 24 always;
         add_header profile-title "base64:${SUB_PROFILE_TITLE_B64}" always;
+        add_header subscription-userinfo $${SUB_LIMIT_ZONE}_userinfo always;
     }
 
     # Legacy URI-list endpoint.
@@ -77,6 +83,7 @@ ${NGINX_TLS_BLOCK}    server_name _;
         add_header Cache-Control "no-store" always;
         add_header profile-update-interval 24 always;
         add_header profile-title "base64:${SUB_PROFILE_TITLE_B64}" always;
+        add_header subscription-userinfo $${SUB_LIMIT_ZONE}_userinfo always;
     }
 
     # Browser-readable URI-list alias.
@@ -88,6 +95,7 @@ ${NGINX_TLS_BLOCK}    server_name _;
         add_header Cache-Control "no-store" always;
         add_header profile-update-interval 24 always;
         add_header profile-title "base64:${SUB_PROFILE_TITLE_B64}" always;
+        add_header subscription-userinfo $${SUB_LIMIT_ZONE}_userinfo always;
     }
 
     # Block hidden files.

@@ -84,6 +84,8 @@ sudo rm -f /etc/systemd/system/raylink-relay-healthcheck.{timer,service}
 sudo rm -f /etc/raylink-relay-healthcheck.env
 sudo systemctl disable --now raylink-relay-cert-renew.timer 2>/dev/null || true
 sudo rm -f /etc/systemd/system/raylink-relay-cert-renew.{timer,service}
+sudo systemctl disable --now raylink-relay-traffic.timer 2>/dev/null || true
+sudo rm -f /etc/systemd/system/raylink-relay-traffic.{timer,service}
 sudo systemctl disable --now raylink-relay.service
 sudo rm -f /etc/systemd/system/raylink-relay.service
 sudo systemctl daemon-reload
@@ -162,6 +164,8 @@ sudo rm -f /etc/systemd/system/raylink-exit-healthcheck.{timer,service}
 sudo rm -f /etc/raylink-exit-healthcheck.env
 sudo systemctl disable --now raylink-exit-cert-renew.timer 2>/dev/null || true
 sudo rm -f /etc/systemd/system/raylink-exit-cert-renew.{timer,service}
+sudo systemctl disable --now raylink-exit-traffic.timer 2>/dev/null || true
+sudo rm -f /etc/systemd/system/raylink-exit-traffic.{timer,service}
 
 sudo systemctl disable --now xray
 sudo rm -f /etc/systemd/system/xray.service

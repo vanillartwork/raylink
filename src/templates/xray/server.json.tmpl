@@ -2,7 +2,7 @@
   "log": {
     "loglevel": "warning"
   },
-${METRICS_BLOCK}  "inbounds": [
+${METRICS_BLOCK}${XRAY_STATS_BLOCK}  "inbounds": [
     {
       "tag": "vless-reality-in",
       "listen": "${LISTEN_ADDRESS}",
@@ -10,10 +10,7 @@ ${METRICS_BLOCK}  "inbounds": [
       "protocol": "vless",
       "settings": {
         "clients": [
-          {
-            "id": "${UUID}",
-            "flow": "${FLOW}"
-          }
+${XRAY_CLIENTS_JSON}
         ],
         "decryption": "none"
       },

@@ -1,0 +1,10 @@
+[Unit]
+Description=Collect RayLink ${NODE_ROLE} per-user traffic every 5 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+Unit=${TRAFFIC_SERVICE_NAME}
+
+[Install]
+WantedBy=timers.target

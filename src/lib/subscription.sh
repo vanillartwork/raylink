@@ -112,6 +112,11 @@ configure_subscription() {
   # rewritten with the final certificate state at the end.
   _write_subscription_env "${old_tls_ident}"
 
+  # Users: keep the primary row on this token, and write the per-user
+  # traffic map the site includes (it must exist before nginx -t).
+  users_sync_primary
+  write_users_userinfo_map
+
   _apply_subscription_site
 
   # nginx now answers the port-80 challenge, so the certificate can be issued.
@@ -144,6 +149,9 @@ configure_subscription() {
   fi
 
   _write_subscription_env "${SUB_TLS_IDENTIFIER:-}"
+
+  # Extra users' links follow the freshly generated primary outputs.
+  write_user_subscriptions
 }
 
 _compute_subscription_urls() {
@@ -175,7 +183,10 @@ _apply_subscription_site() {
   fi
 
   set_subscription_profile_name
-  render_template "${RAYLINK_TEMPLATES}/nginx/subscription.conf.tmpl"     SUB_LIMIT_ZONE SUB_RATE_LIMIT NGINX_ACME_BLOCK NGINX_LISTEN_DIRECTIVE NGINX_TLS_BLOCK SUB_ROOT SUB_RATE_BURST     SUB_PROFILE_FILENAME SUB_PROFILE_TITLE_B64     > "${tmp_nginx_site}"
+  render_template "${RAYLINK_TEMPLATES}/nginx/subscription.conf.tmpl" \
+    SUB_LIMIT_ZONE SUB_RATE_LIMIT SUB_USERINFO_FILE NGINX_ACME_BLOCK NGINX_LISTEN_DIRECTIVE NGINX_TLS_BLOCK \
+    SUB_ROOT SUB_RATE_BURST SUB_PROFILE_FILENAME SUB_PROFILE_TITLE_B64 \
+    > "${tmp_nginx_site}"
 
   if [ ! -f "${NGINX_SITE}" ] || ! cmp -s "${tmp_nginx_site}" "${NGINX_SITE}"; then
     install -m 644 "${tmp_nginx_site}" "${NGINX_SITE}"

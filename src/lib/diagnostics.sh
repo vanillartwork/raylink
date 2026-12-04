@@ -154,6 +154,18 @@ run_doctor() {
     else _warn "Health check timer not active"; _fix "sudo systemctl enable --now ${HEALTHCHECK_TIMER_NAME}"; fi
   fi
 
+  # Users and traffic accounting
+  if [ -s "${USERS_DB}" ]; then
+    local n_users n_disabled
+    n_users="$(awk -F'\t' '!/^#/ && NF >= 9' "${USERS_DB}" | wc -l | tr -d ' ')"
+    n_disabled="$(awk -F'\t' '!/^#/ && $5 == "0"' "${USERS_DB}" | wc -l | tr -d ' ')"
+    _ok "Users: ${n_users} (${n_disabled} disabled) — sudo raylink user list"
+  fi
+  if is_true "${ENABLE_TRAFFIC_STATS:-true}"; then
+    if systemctl is-active --quiet "${TRAFFIC_TIMER_NAME}"; then _ok "Traffic accounting timer active (${TRAFFIC_TIMER_NAME})"
+    else _warn "Traffic accounting timer not active (quotas are not enforced)"; _fix "sudo raylink ${RAYLINK_COMMAND}"; fi
+  fi
+
   # Config present
   if [ -f "${XRAY_CONFIG}" ]; then _ok "Xray config present"
   else _fail "Xray config missing (${XRAY_CONFIG})"; _fix "sudo raylink ${RAYLINK_COMMAND}"; fi
@@ -225,6 +237,11 @@ run_info() {
     printf 'Subscription:   disabled\n'
   fi
   printf 'UUID:           %s\n' "$(_info_secret "${uuid}")"
+  if [ -s "${USERS_DB}" ]; then
+    printf 'Users:          %s (primary: %s; see: sudo raylink user list)\n' \
+      "$(awk -F'\t' '!/^#/ && NF >= 9' "${USERS_DB}" | wc -l | tr -d ' ')" \
+      "$(users_primary_name 2>/dev/null || echo main)"
+  fi
 
   if [ "${SHOW_SECRETS:-false}" != true ]; then
     echo ""

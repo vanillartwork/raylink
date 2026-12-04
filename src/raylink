@@ -18,7 +18,7 @@ export RAYLINK_COMMANDS="${RAYLINK_ROOT}/commands"
 RAYLINK_VERSION="$(cat "${RAYLINK_ROOT}/VERSION" 2>/dev/null || echo "dev")"
 
 # Source shared library modules (order matters: common first).
-for _mod in common dns xray reality subscription subscription_tls client_outputs healthcheck upstream diagnostics; do
+for _mod in common dns xray reality subscription subscription_tls users client_outputs healthcheck upstream diagnostics; do
   # shellcheck source=/dev/null
   . "${RAYLINK_LIB}/${_mod}.sh"
 done
@@ -47,6 +47,9 @@ Commands:
                       timer, config drift, Reality self-test.
   info                Show the installed node's details (secrets hidden;
                       pass --show-secrets to reveal).
+  user                Manage users (each with their own UUID, link, traffic
+                      counter and optional quota). The node's own identity
+                      is the primary user. Run "raylink user help".
   update-xray         Update Xray-core to the latest release (or
                       XRAY_VERSION=vX.Y.Z). Installed configs are tested
                       with the new binary first; services are restarted
@@ -89,6 +92,24 @@ case "${RAYLINK_COMMAND}" in
     # shellcheck source=/dev/null
     . "${RAYLINK_COMMANDS}/${_role}.sh"
     "${_role}_main" "${_diag}" "$@"
+    ;;
+  user|users)
+    # Runs in the installed node's context; RAYLINK_ROLE=exit|relay picks
+    # one when both are installed on this host (default: exit).
+    _role="${RAYLINK_ROLE:-}"
+    if [ -z "${_role}" ]; then
+      _role="$(detect_installed_role)" || {
+        echo "No RayLink node found on this server." >&2
+        echo "Install one first, e.g.: sudo raylink exit" >&2
+        exit 1
+      }
+    fi
+    case "${_role}" in exit|relay) ;; *) echo "RAYLINK_ROLE must be exit or relay." >&2; exit 1 ;; esac
+    RAYLINK_COMMAND="${_role}"
+    export RAYLINK_COMMAND
+    # shellcheck source=/dev/null
+    . "${RAYLINK_COMMANDS}/${_role}.sh"
+    "${_role}_main" user "$@"
     ;;
   update-xray)
     if [ "$#" -gt 0 ]; then

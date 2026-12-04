@@ -57,6 +57,10 @@ if command -v envsubst >/dev/null 2>&1 && [ -n "${PYTHON}" ]; then
     . "${SRC_DIR}/lib/xray.sh"
     # shellcheck source=/dev/null
     . "${SRC_DIR}/lib/dns.sh"
+    # shellcheck source=/dev/null
+    . "${SRC_DIR}/lib/users.sh"
+    # shellcheck source=/dev/null
+    . "${SRC_DIR}/lib/subscription.sh"
 
     PORT=443 ENABLE_TFO=true LISTEN_ADDRESS=0.0.0.0
     UUID=11111111-1111-1111-1111-111111111111 FLOW=xtls-rprx-vision
@@ -78,11 +82,69 @@ if command -v envsubst >/dev/null 2>&1 && [ -n "${PYTHON}" ]; then
     no_leftovers() { ! grep -q '\${[A-Z_]*}' "$1"; }
 
     for ENABLE_XRAY_METRICS in false true; do
-      render_exit_xray_config "${tmp}" && "${PYTHON}" -m json.tool "${tmp}" >/dev/null && no_leftovers "${tmp}"
-      report $? "exit xray config is valid JSON (metrics=${ENABLE_XRAY_METRICS})"
-      render_relay_xray_config "${tmp}" && "${PYTHON}" -m json.tool "${tmp}" >/dev/null && no_leftovers "${tmp}"
-      report $? "relay xray config is valid JSON (metrics=${ENABLE_XRAY_METRICS})"
+      for ENABLE_TRAFFIC_STATS in true false; do
+        render_exit_xray_config "${tmp}" && "${PYTHON}" -m json.tool "${tmp}" >/dev/null && no_leftovers "${tmp}"
+        report $? "exit xray config is valid JSON (metrics=${ENABLE_XRAY_METRICS}, stats=${ENABLE_TRAFFIC_STATS})"
+        render_relay_xray_config "${tmp}" && "${PYTHON}" -m json.tool "${tmp}" >/dev/null && no_leftovers "${tmp}"
+        report $? "relay xray config is valid JSON (metrics=${ENABLE_XRAY_METRICS}, stats=${ENABLE_TRAFFIC_STATS})"
+      done
     done
+    ENABLE_TRAFFIC_STATS=true ENABLE_XRAY_METRICS=false
+
+    # ---- users: store, Xray clients, quotas, per-user subscriptions ----
+    users_tmp="$(mktemp -d)"
+    USERS_DB="${users_tmp}/users.db" USERS_ENV_FILE="${users_tmp}/users.env"
+    SUB_ENV_FILE="${users_tmp}/subscription.env" SUB_TOKEN=primarytoken0123456789abcdef
+    users_init_store
+    printf '%s\t%s\t%s\tuser\t1\t%s\t%s\t%s\t-\n' \
+      alice 33333333-3333-3333-3333-333333333333 alicetoken0123456789abcdef 0 5 5 \
+      bob 44444444-4444-4444-4444-444444444444 bobtoken0123456789abcdefgh 1000 600 500 \
+      >> "${USERS_DB}"
+    [ "$(users_primary_name)" = main ] && [ "$(users_enabled_extra | wc -l | tr -d ' ')" = 2 ]
+    report $? "user store: primary 'main' plus extra users"
+
+    render_exit_xray_config "${tmp}" \
+      && "${PYTHON}" -c 'import json,sys; c=json.load(open(sys.argv[1])); cl=c["inbounds"][0]["settings"]["clients"]; assert [x["email"] for x in cl]==["main@raylink","alice@raylink","bob@raylink"], cl; assert c["api"]["listen"] and c["policy"]["levels"]["0"]["statsUserUplink"]' "${tmp}"
+    report $? "Xray clients: primary first, then enabled users, with stats API"
+
+    _users_reconcile; [ $? -eq 0 ] && users_get bob && [ "${U_ENABLED}" = 0 ] && [ "${U_REASON}" = quota ] \
+      && [ "$(users_enabled_extra | cut -f1)" = alice ]
+    report $? "quota: user over quota is disabled"
+    users_set bob quota 0
+    _users_reconcile; [ $? -eq 0 ] && users_get bob && [ "${U_ENABLED}" = 1 ] && [ "${U_REASON}" = - ]
+    report $? "quota: raising the quota re-enables the user"
+    users_sync_primary
+    users_get main && [ "${U_UUID}" = "${UUID}" ] && [ "${U_TOKEN}" = "${SUB_TOKEN}" ]
+    report $? "primary row follows UUID / SUB_TOKEN"
+
+    [ "$(_users_parse_size 100G)" = 107374182400 ] && [ "$(_users_parse_size 1.5t)" = 1649267441664 ] \
+      && [ "$(_users_parse_size 500MB)" = 524288000 ] && [ "$(_users_parse_size 0)" = 0 ] \
+      && ! _users_parse_size 12X >/dev/null && [ "$(_users_fmt_bytes 1610612736)" = "1.50 GiB" ]
+    report $? "size parsing and formatting"
+
+    ENABLE_SUBSCRIPTION=true SUB_ROOT="${users_tmp}/public" SUB_USERINFO_FILE="${users_tmp}/userinfo.conf"
+    CLASH_FILE="${users_tmp}/clash.yaml" VLESS_FILE="${users_tmp}/vless-uri.txt"
+    printf 'proxies:\n  - uuid: "%s"\n' "${UUID}" > "${CLASH_FILE}"
+    printf 'vless://%s@203.0.113.10:443?security=reality#n\n' "${UUID}" > "${VLESS_FILE}"
+    write_user_subscriptions
+    grep -q 33333333-3333-3333-3333-333333333333 "${SUB_ROOT}/sub/alicetoken0123456789abcdef/clash.yaml" \
+      && base64 -d "${SUB_ROOT}/sub/alicetoken0123456789abcdef/vless" | grep -q '^vless://33333333-3333-3333-3333-333333333333@' \
+      && [ ! -e "${SUB_ROOT}/sub/${SUB_TOKEN}" ]
+    report $? "per-user subscription files carry the user's own UUID"
+    write_users_userinfo_map
+    grep -qF 'map $uri $cloud_xray_sub_limit_userinfo {' "${SUB_USERINFO_FILE}" \
+      && grep -qF '~^/sub/bobtoken0123456789abcdefgh(/|$) "upload=600; download=500; total=0";' "${SUB_USERINFO_FILE}" \
+      && [ "${USERS_USERINFO_CHANGED}" = true ]
+    report $? "subscription-userinfo map lists every user"
+
+    printf "A='1'\nB='2'\n" > "${users_tmp}/kv.env"
+    set_kv_file_var "${users_tmp}/kv.env" A "it's"
+    [ "$(load_kv_file_var "${users_tmp}/kv.env" A)" = "it'\\''s" ] || [ "$(load_kv_file_var "${users_tmp}/kv.env" A)" = "it's" ]
+    report $? "set_kv_file_var updates one key"
+    rm -rf "${users_tmp}"
+    unset ENABLE_SUBSCRIPTION
+    SUB_USERINFO_FILE=/opt/x/nginx-userinfo.conf
+    SUB_ROOT=/opt/x/public
 
     # shellcheck source=/dev/null
     . "${SRC_DIR}/lib/subscription_tls.sh"
@@ -94,7 +156,7 @@ if command -v envsubst >/dev/null 2>&1 && [ -n "${PYTHON}" ]; then
       set_subscription_profile_name
       render_template "${RAYLINK_TEMPLATES}/nginx/subscription.conf.tmpl" \
         SUB_LIMIT_ZONE SUB_RATE_LIMIT NGINX_ACME_BLOCK NGINX_LISTEN_DIRECTIVE NGINX_TLS_BLOCK \
-        SUB_ROOT SUB_RATE_BURST SUB_PROFILE_FILENAME SUB_PROFILE_TITLE_B64 > "${tmp}"
+        SUB_ROOT SUB_RATE_BURST SUB_PROFILE_FILENAME SUB_PROFILE_TITLE_B64 SUB_USERINFO_FILE > "${tmp}"
     }
 
     ENABLE_SUBSCRIPTION=true SUB_TLS=off

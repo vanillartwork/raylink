@@ -1,0 +1,8 @@
+[Unit]
+Description=RayLink ${NODE_ROLE} per-user traffic accounting
+After=network-online.target ${XRAY_SERVICE}
+
+[Service]
+Type=oneshot
+EnvironmentFile=-${HEALTHCHECK_ENV_FILE}
+ExecStart=${TRAFFIC_EXEC}

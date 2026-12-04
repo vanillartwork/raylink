@@ -73,6 +73,14 @@ write_healthcheck_env_file() {
     SUB_TLS_RENEW_DAYS "${SUB_TLS_RENEW_DAYS}"
     CERT_RENEW_SERVICE_NAME "${CERT_RENEW_SERVICE_NAME}"
     CERT_RENEW_TIMER_NAME "${CERT_RENEW_TIMER_NAME}"
+    ENABLE_TRAFFIC_STATS "${ENABLE_TRAFFIC_STATS}"
+    XRAY_API_LISTEN "${XRAY_API_LISTEN}"
+    PRIMARY_USER_NAME "${PRIMARY_USER_NAME}"
+    USERS_DB "${USERS_DB}"
+    USERS_ENV_FILE "${USERS_ENV_FILE}"
+    SUB_USERINFO_FILE "${SUB_USERINFO_FILE}"
+    TRAFFIC_SERVICE_NAME "${TRAFFIC_SERVICE_NAME}"
+    TRAFFIC_TIMER_NAME "${TRAFFIC_TIMER_NAME}"
   )
   [ -n "${LISTEN_ADDRESS_WAS_SET:-}" ] && kv+=( LISTEN_ADDRESS "${LISTEN_ADDRESS}" )
   [ -n "${PUBLIC_IP_WAS_SET:-}" ] && kv+=( PUBLIC_IP "${PUBLIC_IP}" )
@@ -80,14 +88,15 @@ write_healthcheck_env_file() {
 }
 
 install_healthcheck_timer() {
+  # Persist the runtime environment even without the health check timer: the
+  # traffic timer, doctor/info and `raylink user` read it too. The writer is
+  # role-specific (exit vs relay) and defaults to the exit writer.
+  "${HEALTHCHECK_ENV_WRITER:-write_healthcheck_env_file}"
+
   if ! is_true "${ENABLE_HEALTHCHECK_TIMER}"; then
     echo "Skip health check timer because ENABLE_HEALTHCHECK_TIMER=false"
     return 0
   fi
-
-  # Persist the runtime environment for the timer-invoked run. The writer is
-  # role-specific (exit vs relay) and defaults to the exit writer.
-  "${HEALTHCHECK_ENV_WRITER:-write_healthcheck_env_file}"
 
   # In the modular layout the health check runs the installed CLI directly;
   # there is no self-copy. The CLI lives on disk under RAYLINK_LIB_DIR and is

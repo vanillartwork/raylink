@@ -285,6 +285,50 @@ build_metrics_block() {
   fi
 }
 
+# Top-level stats/api/policy blocks for per-user traffic accounting (on by
+# default; the API listens on localhost only). Sets XRAY_STATS_BLOCK to "" or
+# a JSON snippet ending in ",\n", spliced in just before "inbounds".
+build_stats_block() {
+  XRAY_STATS_BLOCK=""
+  if is_true "${ENABLE_TRAFFIC_STATS:-true}"; then
+    printf -v XRAY_STATS_BLOCK '%s\n' \
+      '  "stats": {},' \
+      '  "api": {' \
+      '    "tag": "api",' \
+      "    \"listen\": \"${XRAY_API_LISTEN:-127.0.0.1:10085}\"," \
+      '    "services": ["StatsService"]' \
+      '  },' \
+      '  "policy": {' \
+      '    "levels": {' \
+      '      "0": {' \
+      '        "statsUserUplink": true,' \
+      '        "statsUserDownlink": true' \
+      '      }' \
+      '    }' \
+      '  },'
+  fi
+}
+
+# The inbound "clients" array: the primary user (UUID) first, then every
+# enabled extra user from the user store. Emails ("<name>@raylink") label
+# each user in Xray's traffic stats.
+build_clients_json() {
+  local primary_name entries name uuid
+  primary_name="$(users_primary_name 2>/dev/null || true)"
+  primary_name="${primary_name:-main}"
+  entries="$(_client_json "${UUID}" "${primary_name}")"
+  while IFS=$'\t' read -r name uuid; do
+    [ -n "${name}" ] && [ -n "${uuid}" ] || continue
+    entries+=$',\n'"$(_client_json "${uuid}" "${name}")"
+  done < <(users_enabled_extra 2>/dev/null || true)
+  XRAY_CLIENTS_JSON="${entries}"
+}
+
+_client_json() {
+  printf '          {\n            "id": "%s",\n            "flow": "%s",\n            "email": "%s@raylink"\n          }' \
+    "$1" "${FLOW}" "$2"
+}
+
 # Render the exit Xray config to a path (default: the live config). Used both by
 # write_xray_config and by the doctor drift check (rendering to a temp file).
 render_exit_xray_config() {
@@ -294,8 +338,10 @@ render_exit_xray_config() {
     TFO_JSON_VALUE="true"
   fi
   build_metrics_block
+  build_stats_block
+  build_clients_json
   render_template "${RAYLINK_TEMPLATES}/xray/server.json.tmpl" \
-    METRICS_BLOCK LISTEN_ADDRESS PORT UUID FLOW TFO_JSON_VALUE REALITY_DEST REALITY_SERVER_NAME PRIVATE_KEY SHORT_ID \
+    METRICS_BLOCK XRAY_STATS_BLOCK XRAY_CLIENTS_JSON LISTEN_ADDRESS PORT UUID FLOW TFO_JSON_VALUE REALITY_DEST REALITY_SERVER_NAME PRIVATE_KEY SHORT_ID \
     > "${out}"
 }
 
@@ -317,8 +363,10 @@ render_relay_xray_config() {
     TFO_JSON_VALUE="true"
   fi
   build_metrics_block
+  build_stats_block
+  build_clients_json
   render_template "${RAYLINK_TEMPLATES}/xray/relay-server.json.tmpl" \
-    METRICS_BLOCK LISTEN_ADDRESS PORT UUID FLOW TFO_JSON_VALUE REALITY_DEST REALITY_SERVER_NAME PRIVATE_KEY SHORT_ID \
+    METRICS_BLOCK XRAY_STATS_BLOCK XRAY_CLIENTS_JSON LISTEN_ADDRESS PORT UUID FLOW TFO_JSON_VALUE REALITY_DEST REALITY_SERVER_NAME PRIVATE_KEY SHORT_ID \
     UPSTREAM_ADDRESS UPSTREAM_PORT UPSTREAM_UUID UPSTREAM_FLOW UPSTREAM_SERVER_NAME \
     UPSTREAM_FINGERPRINT UPSTREAM_PUBLIC_KEY UPSTREAM_SHORT_ID \
     > "${out}"

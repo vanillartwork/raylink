@@ -84,6 +84,7 @@ curl -fsSL https://raw.githubusercontent.com/vanillartwork/raylink/main/install.
 | [getting-started.md](docs/getting-started.md) | Start here — server prep, SSH, importing into clients, downloading config |
 | [exit.md](docs/exit.md) | Exit node — installation, configuration, management, and health checks |
 | [relay.md](docs/relay.md) | Relay node — architecture, upstream parameters, and firewall configuration |
+| [users.md](docs/users.md) | Extra users with their own links, traffic counters and quotas |
 | [configuration.md](docs/configuration.md) | Every environment variable — ports, Reality, DNS profiles, IPv6, metrics, downloads |
 | [troubleshooting.md](docs/troubleshooting.md) | Common issues, IPv6-only servers, uninstall |
 
@@ -189,6 +190,7 @@ curl -fsSL https://raw.githubusercontent.com/vanillartwork/raylink/main/install.
 | [getting-started.md](docs/getting-started.md) | 从这里开始 — 服务器准备、SSH、客户端导入、下载配置 |
 | [exit.md](docs/exit.md) | 出口节点 — 安装、选项、管理、自检 |
 | [relay.md](docs/relay.md) | 中转节点 — 模型、upstream 参数、防火墙 |
+| [users.md](docs/users.md) | 多用户：每人独立链接、流量统计与流量配额 |
 | [configuration.md](docs/configuration.md) | 所有环境变量 — 端口、Reality、DNS profile、IPv6、metrics、下载 |
 | [troubleshooting.md](docs/troubleshooting.md) | 常见问题、IPv6-only 服务器、卸载 |
 
