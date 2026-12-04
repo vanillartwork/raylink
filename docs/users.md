@@ -39,12 +39,18 @@ relay on one host, choose with `RAYLINK_ROLE=relay`.
   Xray zeroes its counters when it restarts, so up to 5 minutes of traffic
   can go uncounted at that moment.
 - **Quotas.** When a user reaches their quota they are disabled
-  (`disabled(quota)`) and Xray is reconfigured. Raising the quota, resetting
-  the counters, or the monthly reset day re-enables them automatically. Users
+  (`disabled(quota)`) and Xray is restarted, which also ends the connections
+  they already have open, so the cutoff is immediate. Everyone else
+  reconnects on their own within a moment. Raising the quota, resetting the
+  counters, or the monthly reset day re-enables them without a restart. Users
   you disable by hand stay disabled until `raylink user enable`.
-- **Applying changes.** Adding, deleting, enabling or disabling a user
-  rewrites the Xray config and restarts Xray. Connected clients drop for a
-  moment and reconnect on their own.
+- **Applying changes.** Adding, deleting, enabling or disabling a user (and
+  switching the primary user) updates the Xray config file and applies the
+  change to the running Xray through its API (`xray api adu` / `rmu`), so
+  **nobody else is disconnected**. A deleted or disabled user cannot open new
+  connections; connections they already have stay up until they close. If
+  the API is unavailable (e.g. `ENABLE_TRAFFIC_STATS=false`) or refuses, RayLink
+  falls back to restarting Xray.
 - **Primary user.** The primary user is the owner: it has no quota and cannot
   be disabled or deleted. `raylink user primary NAME` swaps roles. NAME's
   UUID and token become the node's main identity (installer output,

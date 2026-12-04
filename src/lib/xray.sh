@@ -296,7 +296,7 @@ build_stats_block() {
       '  "api": {' \
       '    "tag": "api",' \
       "    \"listen\": \"${XRAY_API_LISTEN:-127.0.0.1:10085}\"," \
-      '    "services": ["StatsService"]' \
+      '    "services": ["StatsService", "HandlerService"]' \
       '  },' \
       '  "policy": {' \
       '    "levels": {' \

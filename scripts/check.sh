@@ -104,7 +104,7 @@ if command -v envsubst >/dev/null 2>&1 && [ -n "${PYTHON}" ]; then
     report $? "user store: primary 'main' plus extra users"
 
     render_exit_xray_config "${tmp}" \
-      && "${PYTHON}" -c 'import json,sys; c=json.load(open(sys.argv[1])); cl=c["inbounds"][0]["settings"]["clients"]; assert [x["email"] for x in cl]==["main@raylink","alice@raylink","bob@raylink"], cl; assert c["api"]["listen"] and c["policy"]["levels"]["0"]["statsUserUplink"]' "${tmp}"
+      && "${PYTHON}" -c 'import json,sys; c=json.load(open(sys.argv[1])); cl=c["inbounds"][0]["settings"]["clients"]; assert [x["email"] for x in cl]==["main@raylink","alice@raylink","bob@raylink"], cl; assert c["api"]["listen"] and "HandlerService" in c["api"]["services"] and c["policy"]["levels"]["0"]["statsUserUplink"]' "${tmp}"
     report $? "Xray clients: primary first, then enabled users, with stats API"
 
     _users_reconcile; [ $? -eq 0 ] && users_get bob && [ "${U_ENABLED}" = 0 ] && [ "${U_REASON}" = quota ] \

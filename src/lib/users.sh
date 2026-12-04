@@ -261,11 +261,14 @@ _users_collect_stats() {
 }
 
 # Monthly reset (TRAFFIC_RESET_DAY) and quota enforcement. Returns 0 when
-# the set of enabled users changed (Xray must be reconfigured), 1 otherwise.
+# the set of enabled users changed, 1 otherwise, and lists the names in
+# USERS_NEWLY_ENABLED / USERS_NEWLY_DISABLED (space-separated).
 _users_reconcile() {
+  USERS_NEWLY_ENABLED=""
+  USERS_NEWLY_DISABLED=""
   _users_db_exists || return 1
-  local before after day period last
-  before="$(users_enabled_extra)"
+  local before after day period last n
+  before="$(users_enabled_extra | cut -f1)"
 
   day="$(load_kv_file_var "${USERS_ENV_FILE}" TRAFFIC_RESET_DAY 2>/dev/null || true)"
   if printf '%s' "${day}" | grep -Eq '^[1-9][0-9]?$'; then
@@ -284,8 +287,28 @@ _users_reconcile() {
     $4 == "user" && $5 == "0" && $9 == "quota" && ($6 == 0 || $7 + $8 < $6) { $5 = 1; $9 = "-" }
     { print }'
 
-  after="$(users_enabled_extra)"
-  [ "${before}" != "${after}" ]
+  after="$(users_enabled_extra | cut -f1)"
+  for n in ${after}; do
+    printf '%s\n' "${before}" | grep -qxF "${n}" || USERS_NEWLY_ENABLED="${USERS_NEWLY_ENABLED:+${USERS_NEWLY_ENABLED} }${n}"
+  done
+  for n in ${before}; do
+    printf '%s\n' "${after}" | grep -qxF "${n}" || USERS_NEWLY_DISABLED="${USERS_NEWLY_DISABLED:+${USERS_NEWLY_DISABLED} }${n}"
+  done
+  [ -n "${USERS_NEWLY_ENABLED}${USERS_NEWLY_DISABLED}" ]
+}
+
+# Apply what _users_reconcile changed. A quota cutoff restarts Xray: removing
+# a user through the API only blocks new connections, while a restart also
+# ends the ones already open, so the cutoff is immediate. Users coming back
+# (quota raised, counters reset) are added live without a restart.
+_users_apply_reconcile() {
+  if [ -n "${USERS_NEWLY_DISABLED:-}" ]; then
+    echo "Quota reached: ${USERS_NEWLY_DISABLED}. Restarting Xray so the cutoff is immediate."
+    users_apply_xray
+  elif [ -n "${USERS_NEWLY_ENABLED:-}" ]; then
+    # shellcheck disable=SC2086
+    users_apply_live add ${USERS_NEWLY_ENABLED}
+  fi
 }
 
 _users_env_set() {
@@ -299,17 +322,80 @@ _users_env_set() {
   write_kv_env_file "${USERS_ENV_FILE}" TRAFFIC_RESET_DAY "${day:-0}" LAST_RESET_PERIOD "${last}"
 }
 
-# Rewrite the Xray config with the current user set and restart Xray.
-# Counters are collected first because a restart zeroes them.
-users_apply_xray() {
-  _users_collect_stats
+_users_load_runtime() {
   load_existing_reality_credentials_for_healthcheck
   if [ -n "${UPSTREAM_ENV_FILE:-}" ]; then
     _load_saved_upstream
     _apply_upstream_defaults
   fi
-  echo "Applying user changes to Xray (connected clients reconnect automatically)..."
+}
+
+# Rewrite the Xray config with the current user set and restart Xray.
+# Counters are collected first because a restart zeroes them. Everyone
+# connected drops for a moment and reconnects automatically.
+users_apply_xray() {
+  _users_collect_stats
+  _users_load_runtime
+  echo "Restarting Xray to apply user changes (connected clients reconnect automatically)..."
   restart_xray_with_current_reality_target
+}
+
+# users_apply_live add|remove NAME...
+# Rewrite the Xray config file (so the change survives restarts), then add or
+# remove the users on the running Xray through its HandlerService API. Other
+# users' connections are untouched. A removed user cannot open new
+# connections; connections they already have stay up until they close.
+# Falls back to a restart when the API is unavailable or refuses.
+users_apply_live() {
+  local action="$1" out
+  shift
+  _users_load_runtime
+  validate_reality_inputs
+  "${XRAY_CONFIG_WRITER:-write_xray_config}"
+  if ! out="$("${XRAY_BIN}" run -test -config "${XRAY_CONFIG}" 2>&1)"; then
+    printf '%s\n' "${out}" >&2
+    echo "Error: the generated Xray config failed validation." >&2
+    exit 1
+  fi
+
+  if _users_api "${action}" "$@"; then
+    echo "Applied to the running Xray without a restart."
+    return 0
+  fi
+  echo "Could not apply the change through the Xray API; restarting Xray instead."
+  _users_collect_stats
+  restart_xray_with_current_reality_target
+}
+
+# Add / remove users on the running Xray. Returns non-zero on any failure.
+_users_api() {
+  local action="$1" name tmp out rc=0
+  shift
+  is_true "${ENABLE_TRAFFIC_STATS:-true}" || return 1
+  systemctl is-active --quiet "${XRAY_SERVICE}" || return 1
+  case "${action}" in
+    add)
+      for name in "$@"; do
+        users_get "${name}" || return 1
+        tmp="$(mktemp)"
+        # Only the inbound tag, protocol and the user matter to `adu`.
+        printf '{"inbounds":[{"tag":"%s","port":%s,"protocol":"vless","settings":{"decryption":"none","clients":[{"id":"%s","flow":"%s","email":"%s@raylink"}]}}]}\n' \
+          "${XRAY_INBOUND_TAG}" "${PORT}" "${U_UUID}" "${FLOW}" "${U_NAME}" > "${tmp}"
+        out="$("${XRAY_BIN}" api adu --server="${XRAY_API_LISTEN}" "${tmp}" 2>&1)" || rc=1
+        # Treat a reported error as failure even if the exit code is 0.
+        printf '%s' "${out}" | grep -qiE 'error|fail' && rc=1
+        rm -f "${tmp}"
+        [ "${rc}" -eq 0 ] || return 1
+      done
+      ;;
+    remove)
+      local -a emails=()
+      for name in "$@"; do emails+=("${name}@raylink"); done
+      out="$("${XRAY_BIN}" api rmu --server="${XRAY_API_LISTEN}" -tag="${XRAY_INBOUND_TAG}" "${emails[@]}" 2>&1)" || return 1
+      if printf '%s' "${out}" | grep -qiE 'error|fail'; then return 1; fi
+      ;;
+    *) return 1 ;;
+  esac
 }
 
 # ------------------------------------------------------------- commands ----
@@ -417,11 +503,17 @@ users_cmd_add() {
   fi
 
   local uuid token
-  uuid="$(_users_new_uuid)"
+  uuid="$(_users_new_uuid 2>/dev/null || true)"
   token="$(openssl rand -hex 24)"
+  # Never write an empty field: the store is tab-separated and `read`
+  # collapses consecutive tabs.
+  if ! printf '%s' "${uuid}" | grep -Eq '^[0-9a-fA-F-]{36}$' || ! validate_subscription_token "${token}"; then
+    echo "Error: could not generate a UUID / token for ${name}." >&2
+    exit 1
+  fi
   printf '%s\t%s\t%s\tuser\t1\t%s\t0\t0\t-\n' "${name}" "${uuid}" "${token}" "${quota}" >> "${USERS_DB}"
 
-  users_apply_xray
+  users_apply_live add "${name}"
   _users_refresh_subscriptions
   echo ""
   echo "Added user ${name}$( [ "${quota}" != 0 ] && printf ' (quota %s)' "$(_users_fmt_bytes "${quota}")")."
@@ -437,7 +529,9 @@ users_cmd_del() {
   if validate_subscription_token "${token}"; then
     rm -rf "${SUB_ROOT:?}/sub/${token}"
   fi
-  [ "${was_enabled}" = 1 ] && users_apply_xray
+  if [ "${was_enabled}" = 1 ]; then
+    users_apply_live remove "$1"
+  fi
   _users_refresh_subscriptions
   echo "Deleted user $1."
 }
@@ -453,7 +547,7 @@ users_cmd_primary() {
     echo "Error: ${U_NAME} has no subscription token." >&2
     exit 1
   fi
-  local new="${U_NAME}" new_uuid="${U_UUID}" new_token="${U_TOKEN}" old
+  local new="${U_NAME}" new_uuid="${U_UUID}" new_token="${U_TOKEN}" was_enabled="${U_ENABLED}" old
   old="$(users_primary_name)"
 
   _users_collect_stats
@@ -467,10 +561,16 @@ users_cmd_primary() {
     set_kv_file_var "${SUB_ENV_FILE}" SUB_TOKEN "${new_token}"
   fi
 
-  # Rebuild everything from the saved files, as the health check does.
+  # Swapping roles keeps the same set of users in Xray (emails do not depend
+  # on the role), so only a previously disabled new primary must be added.
+  # Then rebuild every output from the saved files, as the health check does.
   UUID=""
   SUB_TOKEN=""
-  users_apply_xray
+  if [ "${was_enabled}" = 1 ]; then
+    users_apply_live add
+  else
+    users_apply_live add "${new}"
+  fi
   RAYLINK_MODE="health"
   "${HEALTHCHECK_RUNNER:-run_healthcheck_mode}"
   echo ""
@@ -486,7 +586,8 @@ users_cmd_quota() {
   bytes="$(_users_parse_size "$2")" || { echo "Error: invalid size: $2" >&2; exit 1; }
   _users_collect_stats
   users_set "$1" quota "${bytes}"
-  if _users_reconcile; then users_apply_xray; fi
+  _users_reconcile || true
+  _users_apply_reconcile
   _users_refresh_subscriptions
   if [ "${bytes}" = 0 ]; then echo "Quota for $1: unlimited."; else echo "Quota for $1: $(_users_fmt_bytes "${bytes}")."; fi
 }
@@ -500,7 +601,8 @@ users_cmd_reset() {
     _users_require "$1"
     _users_rewrite '$1 == n { $7 = 0; $8 = 0 } { print }' -v n="$1"
   fi
-  if _users_reconcile; then users_apply_xray; fi
+  _users_reconcile || true
+  _users_apply_reconcile
   _users_refresh_subscriptions
   echo "Traffic counters reset: $1"
 }
@@ -517,7 +619,7 @@ users_cmd_enable() {
     exit 1
   fi
   _users_rewrite '$1 == n { $5 = 1; $9 = "-" } { print }' -v n="$1"
-  users_apply_xray
+  users_apply_live add "$1"
   _users_refresh_subscriptions
   echo "Enabled user $1."
 }
@@ -532,7 +634,7 @@ users_cmd_disable() {
     return 0
   fi
   _users_rewrite '$1 == n { $5 = 0; $9 = "manual" } { print }' -v n="$1"
-  users_apply_xray
+  users_apply_live remove "$1"
   _users_refresh_subscriptions
   echo "Disabled user $1."
 }
@@ -559,9 +661,8 @@ users_cmd_reset_day() {
 # Timer entry point.
 users_cmd_sync() {
   _users_collect_stats
-  if _users_reconcile; then
-    users_apply_xray
-  fi
+  _users_reconcile || true
+  _users_apply_reconcile
   _users_refresh_subscriptions
 }
 
