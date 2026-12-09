@@ -19,6 +19,7 @@ sudo raylink user reset bob               # zero bob's counters (or --all)
 sudo raylink user disable bob             # turn bob off; enable bob to undo
 sudo raylink user del bob                 # delete bob; his link stops working
 sudo raylink user primary alice           # make alice the primary user
+sudo raylink user rotate bob              # new UUID + link for bob; the old ones stop working
 sudo raylink user reset-day 1             # reset all counters on the 1st of each month
 ```
 
@@ -59,6 +60,38 @@ relay on one host, choose with `RAYLINK_ROLE=relay`.
 - **Resets.** `RESET_REALITY_CREDENTIALS=true` / `RESET_SUB_TOKEN=true` on a
   re-install change only the primary user's UUID / token; extra users keep
   theirs.
+
+## If a link leaks
+
+A subscription link is read-only: whoever holds it cannot change anything on
+the server. But it contains the user's UUID, which is what lets a client use
+the node, so a leaked link means someone else can use (and re-share) that
+user's access. Because everyone has their own link, you only need to act on
+that one user:
+
+```bash
+sudo raylink user rotate bob               # new UUID + new link for bob only
+sudo raylink user rotate bob --disconnect  # ...and end connections already open now
+sudo raylink user rotate main              # works for the primary user too
+```
+
+`rotate` gives the user a new UUID and subscription token. The old link and
+the old UUID stop working; traffic history, quota and status are kept, and
+nobody else is affected. Send the user the new link it prints.
+
+- Without `--disconnect` the change is applied live through the Xray API:
+  nobody is disconnected, but connections already opened with the old UUID
+  stay up until they close on their own. `--disconnect` restarts Xray so
+  those end immediately (everyone else reconnects within a moment).
+- Rotating the primary user also updates `server-info.txt`, `raylink info`
+  and the extra users' files, which are derived from the primary's.
+- The REALITY public key and short ID in the link are shared by all users
+  and are not a credential on their own, so they are left unchanged. Only
+  `RESET_REALITY_CREDENTIALS=true` (which invalidates every user's link)
+  changes them.
+
+A sudden jump in one user's traffic in `raylink user list` is the usual sign
+that their link has spread. A quota caps the damage until you rotate.
 
 ## Settings
 

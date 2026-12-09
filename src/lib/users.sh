@@ -126,6 +126,18 @@ _users_new_uuid() {
   fi
 }
 
+# Fresh UUID + subscription token in NEW_UUID / NEW_TOKEN. Never returns an
+# empty value: the store is tab-separated and `read` collapses consecutive
+# tabs, so an empty field would shift the whole row.
+_users_new_credentials() {
+  NEW_UUID="$(_users_new_uuid 2>/dev/null || true)"
+  NEW_TOKEN="$(openssl rand -hex 24)"
+  if ! printf '%s' "${NEW_UUID}" | grep -Eq '^[0-9a-fA-F-]{36}$' || ! validate_subscription_token "${NEW_TOKEN}"; then
+    echo "Error: could not generate a UUID / token for $1." >&2
+    exit 1
+  fi
+}
+
 # "100G", "1.5T", "500MB", "0", "unlimited" -> bytes (binary units).
 _users_parse_size() {
   local v
@@ -340,7 +352,7 @@ users_apply_xray() {
   restart_xray_with_current_reality_target
 }
 
-# users_apply_live add|remove NAME...
+# users_apply_live add|remove|rotate NAME...
 # Rewrite the Xray config file (so the change survives restarts), then add or
 # remove the users on the running Xray through its HandlerService API. Other
 # users' connections are untouched. A removed user cannot open new
@@ -394,6 +406,10 @@ _users_api() {
       out="$("${XRAY_BIN}" api rmu --server="${XRAY_API_LISTEN}" -tag="${XRAY_INBOUND_TAG}" "${emails[@]}" 2>&1)" || return 1
       if printf '%s' "${out}" | grep -qiE 'error|fail'; then return 1; fi
       ;;
+    rotate)
+      # Same email, new UUID: drop the old identity, add the new one.
+      _users_api remove "$@" && _users_api add "$@" || return 1
+      ;;
     *) return 1 ;;
   esac
 }
@@ -409,6 +425,7 @@ Usage: sudo raylink user <command> [args]
   add NAME [--quota SIZE]    Add a user with their own UUID and link
   del NAME                   Delete a user (their link stops working)
   primary NAME               Make NAME the primary user (the node's main link)
+  rotate NAME [--disconnect] New UUID and link for NAME; the old ones stop working
   quota NAME SIZE|0          Set a traffic quota (e.g. 100G, 1.5T; 0 = unlimited)
   reset NAME|--all           Zero traffic counters (re-enables quota-disabled users)
   disable NAME / enable NAME Turn a user off / back on
@@ -502,16 +519,8 @@ users_cmd_add() {
     exit 1
   fi
 
-  local uuid token
-  uuid="$(_users_new_uuid 2>/dev/null || true)"
-  token="$(openssl rand -hex 24)"
-  # Never write an empty field: the store is tab-separated and `read`
-  # collapses consecutive tabs.
-  if ! printf '%s' "${uuid}" | grep -Eq '^[0-9a-fA-F-]{36}$' || ! validate_subscription_token "${token}"; then
-    echo "Error: could not generate a UUID / token for ${name}." >&2
-    exit 1
-  fi
-  printf '%s\t%s\t%s\tuser\t1\t%s\t0\t0\t-\n' "${name}" "${uuid}" "${token}" "${quota}" >> "${USERS_DB}"
+  _users_new_credentials "${name}"
+  printf '%s\t%s\t%s\tuser\t1\t%s\t0\t0\t-\n' "${name}" "${NEW_UUID}" "${NEW_TOKEN}" "${quota}" >> "${USERS_DB}"
 
   users_apply_live add "${name}"
   _users_refresh_subscriptions
@@ -576,6 +585,69 @@ users_cmd_primary() {
   echo ""
   echo "Primary user is now ${new} (${old} is a regular user and keeps its own link)."
   users_print_links "${new}"
+}
+
+# rotate NAME [--disconnect]: new UUID and subscription token for one user
+# (the primary user included), e.g. after their link leaked. The old link
+# and UUID stop working; traffic history, quota and everyone else are kept.
+# The REALITY keys are shared and are not a credential on their own, so
+# they stay unchanged.
+users_cmd_rotate() {
+  local name="${1:-}" disconnect=false
+  [ -n "${name}" ] || { users_usage >&2; exit 1; }
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --disconnect) disconnect=true; shift ;;
+      *) echo "Error: unknown option: $1" >&2; exit 1 ;;
+    esac
+  done
+  _users_require "${name}"
+  local role="${U_ROLE}" enabled="${U_ENABLED}" old_token="${U_TOKEN}" new_token
+  _users_new_credentials "${name}"
+  new_token="-"
+  validate_subscription_token "${old_token}" && new_token="${NEW_TOKEN}"
+
+  _users_collect_stats
+  _users_rewrite '$1 == n { $2 = u; $3 = t } { print }' -v n="${name}" -v u="${NEW_UUID}" -v t="${new_token}"
+  if validate_subscription_token "${old_token}"; then
+    rm -rf "${SUB_ROOT:?}/sub/${old_token}"
+  fi
+  if [ "${role}" = primary ]; then
+    # The primary user's identity lives in reality.env / subscription.env.
+    set_kv_file_var "${REALITY_ENV_FILE}" UUID "${NEW_UUID}"
+    if [ "${new_token}" != "-" ] && [ -f "${SUB_ENV_FILE}" ]; then
+      set_kv_file_var "${SUB_ENV_FILE}" SUB_TOKEN "${new_token}"
+    fi
+    UUID=""
+    SUB_TOKEN=""
+  fi
+
+  if [ "${enabled}" = 1 ]; then
+    if [ "${disconnect}" = true ]; then
+      # A restart also ends connections opened with the old UUID.
+      users_apply_xray
+    else
+      users_apply_live rotate "${name}"
+    fi
+  fi
+
+  if [ "${role}" = primary ]; then
+    # New primary UUID: regenerate every output (and the extra users' files
+    # derived from it), as the health check does.
+    RAYLINK_MODE="health"
+    "${HEALTHCHECK_RUNNER:-run_healthcheck_mode}"
+  else
+    _users_refresh_subscriptions
+  fi
+
+  echo ""
+  echo "Rotated ${name}: the old link and UUID no longer work."
+  if [ "${enabled}" = 1 ] && [ "${disconnect}" != true ]; then
+    echo "Connections already open with the old UUID stay up until they close;"
+    echo "add --disconnect to end them now (restarts Xray; everyone reconnects automatically)."
+  fi
+  users_print_links "${name}"
 }
 
 users_cmd_quota() {
@@ -685,6 +757,7 @@ run_user_command() {
     add)                    users_cmd_add "$@" ;;
     del|delete|rm|remove)   users_cmd_del "$@" ;;
     primary|set-primary)    users_cmd_primary "$@" ;;
+    rotate)                 users_cmd_rotate "$@" ;;
     quota)                  users_cmd_quota "$@" ;;
     reset)                  users_cmd_reset "$@" ;;
     enable)                 users_cmd_enable "$@" ;;
