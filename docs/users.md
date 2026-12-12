@@ -24,6 +24,7 @@ sudo raylink user note bob "Bob's laptop" # change the note (no text clears it)
 sudo raylink user reset bob               # zero bob's counters (or --all)
 sudo raylink user disable bob             # turn bob off; enable bob to undo
 sudo raylink user del bob                 # delete bob; his link stops working
+sudo raylink user del bob --disconnect    # ...and end his open connections now
 sudo raylink user primary alice           # make alice the primary user
 sudo raylink user rotate bob              # new UUID + link for bob; the old ones stop working
 sudo raylink user reset-day 1             # reset all counters on the 1st of each month
@@ -42,7 +43,7 @@ relay on one host, choose with `RAYLINK_ROLE=relay`.
   of deleted or rotated tokens are removed.
 - **Traffic.** Xray counts each user's traffic. A timer
   (`raylink-exit-traffic.timer`, every 5 minutes) adds the counts to the user
-  usage file. Subscription responses carry a `subscription-userinfo` header,
+  usage file; when no counter, status or setting changed, it stops there. Subscription responses carry a `subscription-userinfo` header,
   so clients such as Clash Verge, FlClash and Hiddify show used traffic (and
   the total, for users with a quota).
   Xray zeroes its counters when it restarts, so up to 5 minutes of traffic
@@ -56,7 +57,8 @@ relay on one host, choose with `RAYLINK_ROLE=relay`.
 - **Expiry.** `--expire` / `expire` take `7d`, `12h` or `2w` from now, `+30d`
   to extend the current expiry (counted from now if it has already passed),
   a date such as `2027-01-31` (valid through that day, server time), or
-  `never`. The traffic timer checks every 5 minutes, so a user stops working
+  `never`. Times are shown with the server's time zone (cloud servers often
+  run in UTC). The traffic timer checks every 5 minutes, so a user stops working
   within 5 minutes of their expiry. Subscription responses carry `expire=`
   in `subscription-userinfo`, so clients such as Clash Verge, Shadowrocket
   and Hiddify show the date.
@@ -69,7 +71,8 @@ relay on one host, choose with `RAYLINK_ROLE=relay`.
   Xray's API (`xray api adu` / `rmu`), so **nobody else is disconnected**; it
   renders every user's subscription files, removes stale ones and updates the
   nginx traffic map. A removed or disabled user cannot open new connections;
-  connections they already have stay up until they close.
+  connections they already have stay up until they close (add `--disconnect`
+  to `del`, `disable` or `rotate` to end them at once).
 - **When Xray restarts.** When a user reaches their quota or expires (the
   restart also ends connections they already have open, so the cutoff is
   immediate), with
