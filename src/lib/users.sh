@@ -272,7 +272,11 @@ _users_parse_expiry() {
     never|0|none|off) echo 0; return 0 ;;
   esac
   if printf '%s' "${when}" | grep -Eq '^\+?[0-9]+[hdw]$'; then
-    n="${when//[!0-9]/}"
+    # Base 10 explicitly: "08d" would otherwise be read as an invalid octal
+    # number. A zero duration ("0d") would expire the user at once: reject it
+    # (use "never" to remove an expiry).
+    n=$((10#${when//[!0-9]/}))
+    [ "${n}" -gt 0 ] || return 1
     unit="${when: -1}"
     case "${unit}" in
       h) secs=$((n * 3600)) ;;
@@ -293,12 +297,13 @@ _users_parse_expiry() {
   return 1
 }
 
-# Unix time -> "2027-01-31 23:59" (server local time); 0 -> "never".
+# Unix time -> "2027-01-31 23:59 UTC" (server local time, with its zone so
+# nobody misreads it by 8 hours); 0 -> "never".
 _users_fmt_time() {
   if [ "${1:-0}" = 0 ]; then
     echo never
   else
-    date -d "@$(( $1 - 60 ))" '+%Y-%m-%d %H:%M'
+    date -d "@$(( $1 - 60 ))" '+%Y-%m-%d %H:%M %Z'
   fi
 }
 
@@ -491,6 +496,20 @@ users_reconcile() {
   _users_reconcile_xray "${force_restart}"
   users_render_outputs
   refresh_primary_outputs
+  _users_state_fingerprint > "${USERS_STATE_FILE}"
+}
+
+# Everything the reconcile output depends on: every user's derived status
+# (time-dependent: expiry), quota, counters and note; the node settings and
+# detected state; and the live Xray config. If this is unchanged since the
+# last reconcile, there is nothing to apply or re-render.
+_users_state_fingerprint() {
+  {
+    users_table
+    cat "${RUNTIME_ENV_FILE}" "${REALITY_ENV_FILE}" "${SUB_ENV_FILE}" \
+        "${HEALTHCHECK_ENV_FILE}" "${XRAY_CONFIG}" 2>/dev/null || true
+    printf '%s\n' "${RAYLINK_VERSION:-}"
+  } | sha256sum | cut -d' ' -f1
 }
 
 # Clients ("email<TAB>id") of the client-facing inbound in an Xray config.
@@ -641,20 +660,23 @@ Usage: sudo raylink user <command> [args]
   show NAME                  A user's subscription / VLESS links and details
   add NAME [--quota SIZE] [--expire WHEN] [--note TEXT]
                              Add a user with their own UUID and link
-  del NAME                   Delete a user (their link stops working)
+  del NAME [--disconnect]    Delete a user (their link stops working)
   rotate NAME [--disconnect] New UUID and link for NAME; the old ones stop working
   primary NAME               Make NAME the primary user (whose links the node shows)
   quota NAME SIZE|0          Set a traffic quota (e.g. 100G, 1.5T; 0 = unlimited)
   expire NAME WHEN|never     Set when the user stops working (see WHEN below)
   note NAME [TEXT]           Set a note shown in list (no TEXT clears it)
   reset NAME|--all           Zero traffic counters
-  disable NAME / enable NAME Turn a user off / back on
+  disable NAME [--disconnect] / enable NAME
+                             Turn a user off / back on
   reset-day DAY|0            Reset all counters monthly on DAY (1-28); 0 = never
   sync                       Collect traffic and apply quotas (run by a timer)
 
 SIZE uses binary units: K, M, G, T (e.g. 500M, 100G).
 WHEN is 7d / 12h / 2w from now, +30d to extend the current expiry, or a date
 (2027-01-31 = valid through that day, server time); never removes it.
+--disconnect also ends the user's open connections now (restarts Xray;
+everyone else reconnects automatically).
 The primary user has no quota or expiry and cannot be disabled or deleted;
 make another user primary first.
 USAGE
@@ -699,14 +721,14 @@ users_print_links() {
 
 users_cmd_list() {
   _users_collect_stats
-  printf '%-16s %-8s %-11s %-24s %-17s %s\n' NAME ROLE STATUS "USED / QUOTA" EXPIRES NOTE
+  printf '%-16s %-8s %-11s %-24s %-21s %s\n' NAME ROLE STATUS "USED / QUOTA" EXPIRES NOTE
   local name uuid token status quota up down primary expires note quota_s exp_s
   while IFS=$'\t' read -r name uuid token status quota up down primary expires note; do
     [ -n "${name}" ] || continue
     if [ "${quota}" = 0 ]; then quota_s=unlimited; else quota_s="$(_users_fmt_bytes "${quota}")"; fi
     if [ "${expires}" = 0 ]; then exp_s=-; else exp_s="$(_users_fmt_time "${expires}")"; fi
     [ "${note}" = "-" ] && note=""
-    printf '%-16s %-8s %-11s %-24s %-17s %s\n' "${name}" "$( [ "${primary}" = 1 ] && echo primary || echo user)" \
+    printf '%-16s %-8s %-11s %-24s %-21s %s\n' "${name}" "$( [ "${primary}" = 1 ] && echo primary || echo user)" \
       "$(_users_status_text "${status}")" \
       "$(_users_fmt_bytes "$(awk -v a="${up}" -v b="${down}" 'BEGIN { printf "%.0f", a + b }')") / ${quota_s}" \
       "${exp_s}" "${note}"
@@ -773,14 +795,39 @@ users_cmd_add() {
   users_print_links "${name}"
 }
 
+# Parse an optional --disconnect after NAME (del / disable / rotate).
+# Sets USERS_DISCONNECT=true|false; exits on anything else.
+_users_parse_disconnect() {
+  USERS_DISCONNECT=false
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --disconnect) USERS_DISCONNECT=true; shift ;;
+      *) echo "Error: unknown option: $1" >&2; exit 1 ;;
+    esac
+  done
+}
+
+# users_reconcile, restarting Xray when --disconnect was given so the
+# user's open connections end now instead of when they close on their own.
+_users_reconcile_maybe_disconnect() {
+  if [ "${USERS_DISCONNECT}" = true ]; then
+    users_reconcile --restart
+  else
+    users_reconcile
+  fi
+}
+
 users_cmd_del() {
   [ -n "${1:-}" ] || { users_usage >&2; exit 1; }
-  _users_require "$1"
+  local name="$1"
+  shift
+  _users_parse_disconnect "$@"
+  _users_require "${name}"
   _users_not_primary "it cannot be deleted"
-  _users_update 'del(.users[$n])' --arg n "$1"
-  _usage_update 'del(.[$n])' --arg n "$1"
-  users_reconcile
-  echo "Deleted user $1."
+  _users_update 'del(.users[$n])' --arg n "${name}"
+  _usage_update 'del(.[$n])' --arg n "${name}"
+  _users_reconcile_maybe_disconnect
+  echo "Deleted user ${name}."
 }
 
 users_cmd_primary() {
@@ -805,15 +852,10 @@ users_cmd_primary() {
 # history, quota and everyone else are kept. The REALITY keys are shared and
 # not a credential on their own, so they stay unchanged.
 users_cmd_rotate() {
-  local name="${1:-}" disconnect=false
+  local name="${1:-}"
   [ -n "${name}" ] || { users_usage >&2; exit 1; }
   shift
-  while [ "$#" -gt 0 ]; do
-    case "$1" in
-      --disconnect) disconnect=true; shift ;;
-      *) echo "Error: unknown option: $1" >&2; exit 1 ;;
-    esac
-  done
+  _users_parse_disconnect "$@"
   _users_require "${name}"
   local active=false
   [ "${U_STATUS}" = active ] && active=true
@@ -821,14 +863,10 @@ users_cmd_rotate() {
   _users_update '.users[$n].uuid = $u | .users[$n].token = $t' \
     --arg n "${name}" --arg u "${NEW_UUID}" --arg t "${NEW_TOKEN}"
 
-  if [ "${disconnect}" = true ]; then
-    users_reconcile --restart
-  else
-    users_reconcile
-  fi
+  _users_reconcile_maybe_disconnect
   echo ""
   echo "Rotated ${name}: the old link and UUID no longer work."
-  if [ "${active}" = true ] && [ "${disconnect}" != true ]; then
+  if [ "${active}" = true ] && [ "${USERS_DISCONNECT}" != true ]; then
     echo "Connections already open with the old UUID stay up until they close;"
     echo "add --disconnect to end them now (restarts Xray; everyone reconnects automatically)."
   fi
@@ -911,15 +949,18 @@ users_cmd_enable() {
 
 users_cmd_disable() {
   [ -n "${1:-}" ] || { users_usage >&2; exit 1; }
-  _users_require "$1"
+  local name="$1"
+  shift
+  _users_parse_disconnect "$@"
+  _users_require "${name}"
   _users_not_primary "it cannot be disabled"
-  if [ "$(users_field "$1" enabled)" = false ]; then
+  if [ "$(users_field "${name}" enabled)" = false ]; then
     echo "${U_NAME} is already disabled."
     return 0
   fi
-  _users_update '.users[$n].enabled = false' --arg n "$1"
-  users_reconcile
-  echo "Disabled user $1."
+  _users_update '.users[$n].enabled = false' --arg n "${name}"
+  _users_reconcile_maybe_disconnect
+  echo "Disabled user ${name}."
 }
 
 users_cmd_reset_day() {
@@ -944,6 +985,12 @@ users_cmd_reset_day() {
 # Timer entry point.
 users_cmd_sync() {
   _users_collect_stats
+  _users_monthly_reset
+  # Idle node (no new traffic, nobody expired, no setting changed): skip the
+  # Xray check and re-rendering every user's files every 5 minutes.
+  if [ -s "${USERS_STATE_FILE}" ] && [ "$(_users_state_fingerprint)" = "$(cat "${USERS_STATE_FILE}")" ]; then
+    return 0
+  fi
   users_reconcile
 }
 

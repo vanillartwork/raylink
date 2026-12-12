@@ -156,7 +156,7 @@ ${qr_block}
   </div>
 
   <p class="foot" data-zh="这个链接只属于你，请勿转发给他人。">This link is yours alone; please don't share it.</p>
-  <p class="foot"><span data-zh="更新于">Updated</span> $(date '+%Y-%m-%d %H:%M')</p>
+  <p class="foot"><span data-zh="更新于">Updated</span> $(date '+%Y-%m-%d %H:%M %Z')</p>
 </main>
 <script>
 (function () {

@@ -431,8 +431,6 @@ install_required_packages() {
   # Install nginx only when subscription hosting is enabled.
   if is_true "${ENABLE_SUBSCRIPTION:-false}"; then
     command -v nginx >/dev/null 2>&1 || packages+=(nginx)
-    # QR code on the browser import page (optional: the page works without).
-    command -v qrencode >/dev/null 2>&1 || packages+=(qrencode)
   fi
 
   if ! command -v apt-get >/dev/null 2>&1; then
@@ -442,6 +440,14 @@ install_required_packages() {
   fi
   apt-get update
   DEBIAN_FRONTEND=noninteractive apt-get install -y "${packages[@]}"
+
+  # Optional: the QR code on the browser import page. qrencode lives in
+  # Ubuntu's universe component, which some minimal images leave disabled,
+  # so it must never fail the install (the page just has no QR code).
+  if is_true "${ENABLE_SUBSCRIPTION:-false}" && ! command -v qrencode >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y qrencode >/dev/null 2>&1 \
+      || echo "Note: qrencode is not available; the import page will have no QR code."
+  fi
 }
 
 apply_tcp_tuning() {

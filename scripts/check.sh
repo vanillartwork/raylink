@@ -12,7 +12,12 @@ SRC_DIR="${REPO_ROOT}/src"
 rc=0
 
 echo "== bash -n syntax check =="
-mapfile -t scripts < <(
+# while-read instead of mapfile: also works with macOS's bash 3.2. (The
+# render checks below still need GNU date / base64 / envsubst.)
+scripts=()
+while IFS= read -r s; do
+  scripts+=("${s}")
+done < <(
   {
     printf '%s\n' "${REPO_ROOT}/install.sh"
     printf '%s\n' "${SRC_DIR}/raylink"
@@ -195,8 +200,10 @@ if command -v envsubst >/dev/null 2>&1 && [ -n "${PYTHON}" ]; then
         && [ "$(_users_parse_expiry +1d $((now - 999)))" -le $((now + 86402)) ] \
         && [ "$(_users_parse_expiry 2027-01-31)" = "$(date -d '2027-02-01' +%s)" ] \
         && ! _users_parse_expiry 30x >/dev/null 2>&1 && ! _users_parse_expiry 2027-13-45 >/dev/null 2>&1 \
-        && [ "$(_users_fmt_time "$(date -d '2027-02-01' +%s)")" = "2027-01-31 23:59" ]
-      report $? "expiry parsing: never / 7d / 12h / +1d extends / dates / invalid"
+        && [ "$(_users_fmt_time "$(date -d '2027-02-01' +%s)")" = "2027-01-31 23:59 $(date -d '2027-01-31' +%Z)" ] \
+        && ! _users_parse_expiry 0d >/dev/null 2>&1 && ! _users_parse_expiry +0h >/dev/null 2>&1 \
+        && [ "$(_users_parse_expiry 08d)" -ge $((now + 691200)) ] && [ "$(_users_parse_expiry 09h)" -ge $((now + 32400)) ]
+      report $? "expiry parsing: never / 7d / 12h / 08d / +1d extends / dates / 0d and invalid rejected"
       _users_update '.users.alice.expires = $e | .users.alice.note = "室友的手机 phone"' --argjson e $((now - 60))
       users_get alice && [ "${U_STATUS}" = expired ] && [ "${U_EXPIRES}" = $((now - 60)) ]
       report $? "past expiry makes a user expired"
