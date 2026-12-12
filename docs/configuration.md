@@ -80,6 +80,23 @@ Hiddify and `curl`, receives the base64 `vless://` list. The fixed endpoints
 `/sub/TOKEN/clash.yaml` and `/sub/TOKEN/vless` always return one format.
 Responses carry `profile-update-interval: 24` so clients refresh daily.
 
+Opened in a web browser (a `Mozilla/` User-Agent that asks for `text/html`,
+which proxy clients do not), the same link shows an **import page** instead
+of downloading the raw list: a QR code of the link to scan with a phone, the
+link with a copy button, one-tap import buttons (Clash Verge / FlClash /
+Mihomo Party, Shadowrocket, Hiddify, v2rayNG, Stash), and the user's status,
+traffic and expiry. Text follows the browser language (Chinese or English).
+The page is one static file per user with no external resources, served
+with a strict Content-Security-Policy; like the subscription, only someone
+with the link can open it.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `SUB_IMPORT_PAGE` | `true` | Serve the import page to browsers; `false` = browsers get the plain-text list |
+
+The QR code uses `qrencode`, installed with nginx; without it the page simply
+has no QR code.
+
 ## HTTPS subscription without a domain
 
 The subscription returns your full node credentials, so by default RayLink

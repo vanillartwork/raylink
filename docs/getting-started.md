@@ -176,7 +176,10 @@ The installer serves three link types. Use the one your client supports (see [Ap
 | **Direct VLESS Link** | `vless://…` |
 
 The Universal URL detects Clash-family clients by their User-Agent and serves
-them the Clash YAML, so in most cases sharing that one link is enough.
+them the Clash YAML, so in most cases sharing that one link is enough. If
+someone opens it in a browser (say, by tapping it in a chat app), they get an
+import page with a QR code, a copy button and one-tap import buttons instead
+of a file download.
 (`http://` instead of `https://` if the certificate could not be obtained.)
 When subscription hosting is enabled, the installer prints the two subscription
 URLs; when it is disabled, it prints the Direct VLESS Link instead.
@@ -501,7 +504,7 @@ curl -fsSL https://raw.githubusercontent.com/vanillartwork/raylink/main/install.
 | **Clash Subscription URL** | `https://SERVER:8080/sub/TOKEN/clash.yaml` |
 | **Direct VLESS Link** | `vless://…` |
 
-Universal 链接会根据客户端 User-Agent 自动返回对应格式（Clash 系客户端得到 Clash 配置，其他客户端得到 VLESS 订阅），大多数情况下分享这一条即可。若证书未能申请成功，链接为 `http://` 而非 `https://`。
+Universal 链接会根据客户端 User-Agent 自动返回对应格式（Clash 系客户端得到 Clash 配置，其他客户端得到 VLESS 订阅），大多数情况下分享这一条即可。如果对方在浏览器里打开（比如在聊天软件里直接点开），会看到一个导入页面：二维码、复制按钮和一键导入按钮，而不是下载一个文件。若证书未能申请成功，链接为 `http://` 而非 `https://`。
 
 - **启用订阅时**：部署程序将同时提供 **Universal** 和 **Clash** 订阅链接；
 - **禁用 HTTP 订阅时**：程序将仅输出 **VLESS** 链接。

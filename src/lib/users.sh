@@ -405,8 +405,8 @@ _users_monthly_reset() {
 
 # --------------------------------------------------------------- render ----
 
-# Every user's subscription files under SUB_ROOT/sub/<token>/, rendered the
-# same way; directories of tokens no longer in the store (deleted or rotated
+# Every user's subscription files under SUB_ROOT/sub/<token>/ (client
+# configs plus the browser import page), rendered the same way; directories of tokens no longer in the store (deleted or rotated
 # users) are removed; the nginx traffic map is rewritten (nginx reloaded only
 # when it changed).
 users_render_outputs() {
@@ -414,7 +414,7 @@ users_render_outputs() {
   _users_store_exists || return 0
   users_lock
 
-  local rows name uuid token tokens=" " d b
+  local rows name uuid token status quota up down primary expires tokens=" " d b
   rows="$(users_table)"
   if [ -z "${rows}" ]; then
     echo "Warning: no users in ${USERS_FILE}; subscription files left untouched." >&2
@@ -423,9 +423,10 @@ users_render_outputs() {
   mkdir -p "${SUB_ROOT}/sub"
   chmod 755 "${SUB_ROOT}" "${SUB_ROOT}/sub"
 
-  while IFS=$'\t' read -r name uuid token _; do
+  while IFS=$'\t' read -r name uuid token status quota up down primary expires _; do
     validate_subscription_token "${token}" || continue
     render_user_subscription_files "${uuid}" "${SUB_ROOT}/sub/${token}"
+    render_import_page "${SUB_ROOT}/sub/${token}" "${token}" "${status}" "${quota}" "${up}" "${down}" "${expires}"
     tokens+="${token} "
   done <<< "${rows}"
 

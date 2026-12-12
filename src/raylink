@@ -18,7 +18,7 @@ export RAYLINK_COMMANDS="${RAYLINK_ROOT}/commands"
 RAYLINK_VERSION="$(cat "${RAYLINK_ROOT}/VERSION" 2>/dev/null || echo "dev")"
 
 # Source shared library modules (order matters: common first).
-for _mod in common dns xray reality subscription subscription_tls users client_outputs healthcheck upstream diagnostics; do
+for _mod in common dns xray reality subscription subscription_tls users client_outputs import_page healthcheck upstream diagnostics; do
   # shellcheck source=/dev/null
   . "${RAYLINK_LIB}/${_mod}.sh"
 done

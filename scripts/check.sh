@@ -71,6 +71,8 @@ if command -v envsubst >/dev/null 2>&1 && [ -n "${PYTHON}" ]; then
     . "${SRC_DIR}/lib/subscription.sh"
     # shellcheck source=/dev/null
     . "${SRC_DIR}/lib/client_outputs.sh"
+    # shellcheck source=/dev/null
+    . "${SRC_DIR}/lib/import_page.sh"
 
     PORT=443 ENABLE_TFO=true LISTEN_ADDRESS=0.0.0.0
     UUID=11111111-1111-1111-1111-111111111111 FLOW=xtls-rprx-vision
@@ -145,6 +147,7 @@ if command -v envsubst >/dev/null 2>&1 && [ -n "${PYTHON}" ]; then
       # Per-user files, orphan cleanup, traffic map.
       ENABLE_SUBSCRIPTION=true SUB_ROOT="${users_tmp}/public" SUB_USERINFO_FILE="${users_tmp}/userinfo.conf"
       PUBLIC_IP=203.0.113.10 PUBLIC_CLASH_HOST=203.0.113.10 PUBLIC_URI_HOST=203.0.113.10 PUBLIC_IP_FAMILY=4
+      PUBLIC_URL_HOST=203.0.113.10 SUB_SCHEME=https SUB_PORT=8080
       NODE_NAME=RayLink CLIENT_FINGERPRINT=chrome PUBLIC_KEY=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
       DNS_EFFECTIVE_PROFILE=mixed
       mkdir -p "${SUB_ROOT}/sub/oldtoken0123456789abcdefgh" "${SUB_ROOT}/sub/not-a-token"
@@ -155,6 +158,29 @@ if command -v envsubst >/dev/null 2>&1 && [ -n "${PYTHON}" ]; then
         && [ -f "${SUB_ROOT}/sub/caroltoken0123456789abcdef/vless" ] \
         && [ ! -e "${SUB_ROOT}/sub/oldtoken0123456789abcdefgh" ] && [ -d "${SUB_ROOT}/sub/not-a-token" ]
       report $? "every user rendered the same way; orphaned token dirs removed"
+
+      # Browser import page.
+      page="${SUB_ROOT}/sub/bobtoken0123456789abcdefgh/index.html"
+      [ -f "${page}" ] \
+        && grep -qF '<code id="sub">https://203.0.113.10:8080/sub/bobtoken0123456789abcdefgh</code>' "${page}" \
+        && grep -qF 'clash://install-config?url=https%3A%2F%2F203.0.113.10%3A8080%2Fsub%2Fbobtoken0123456789abcdefgh%2Fclash.yaml&amp;name=RayLink' "${page}" \
+        && grep -qF "shadowrocket://add/sub://$(printf '%s' 'https://203.0.113.10:8080/sub/bobtoken0123456789abcdefgh' | base64_one_line)" "${page}" \
+        && grep -qF 'Over quota' "${page}" \
+        && ! grep -qiE '<(script|link|img|iframe)[^>]+(src|href)=' "${page}" \
+        && ! grep -q '<svg' "${page}"
+      report $? "import page: link, deep links, status; no external resources; no QR without qrencode"
+      NODE_NAME='<b>Bob & "Co"</b>' users_render_outputs
+      grep -qF '<title>&lt;b&gt;Bob &amp; &quot;Co&quot;&lt;/b&gt;</title>' "${page}" && ! grep -qF '<b>Bob' "${page}"
+      report $? "import page escapes the node name"
+      qr_bin="${users_tmp}/bin"; mkdir -p "${qr_bin}"
+      printf '#!/bin/sh\nprintf "<?xml version=\\"1.0\\"?>\\n<svg viewBox=\\"0 0 25 25\\"><rect/></svg>\\n"\n' > "${qr_bin}/qrencode"
+      chmod +x "${qr_bin}/qrencode"
+      PATH="${qr_bin}:${PATH}" users_render_outputs
+      grep -qF '<div class="qr"><svg viewBox="0 0 25 25"><rect/></svg></div>' "${page}" && ! grep -qF '<?xml' "${page}"
+      report $? "import page embeds the QR code as inline SVG"
+      SUB_IMPORT_PAGE=false users_render_outputs
+      [ ! -e "${page}" ] && [ -f "${SUB_ROOT}/sub/bobtoken0123456789abcdefgh/vless.txt" ]
+      report $? "SUB_IMPORT_PAGE=false removes the page (browsers fall back to vless.txt)"
       grep -qF 'map $uri $cloud_xray_sub_limit_userinfo {' "${SUB_USERINFO_FILE}" \
         && grep -qF '~^/sub/bobtoken0123456789abcdefgh(/|$) "upload=600; download=500; total=1000";' "${SUB_USERINFO_FILE}" \
         && grep -qF '~^/sub/alicetoken0123456789abcdef(/|$) "upload=5; download=5";' "${SUB_USERINFO_FILE}"
@@ -256,6 +282,47 @@ if command -v envsubst >/dev/null 2>&1 && [ -n "${PYTHON}" ]; then
       && grep -qF 'error_page 403 404 497 = @raylink_drop;' "${tmp}" \
       && ! grep -q 'return 404' "${tmp}"
     report $? "nginx accepts a trailing slash and silently drops probes"
+
+    # The format map, replayed against real User-Agent / Accept pairs.
+    "${PYTHON}" - "${tmp}" <<'PYMAP'
+import re, sys
+conf = open(sys.argv[1]).read()
+body = re.search(r'map "\$http_user_agent\|\$http_accept" \$\w+_format \{(.*?)\n\}', conf, re.S).group(1)
+rules = []
+for line in body.strip().splitlines():
+    key, val = line.strip().rstrip(';').rsplit(None, 1)
+    rules.append((key.strip('"'), val))
+def fmt(ua, accept):
+    s = ua + "|" + accept
+    for key, val in rules:
+        if key.startswith("~*") and re.search(key[2:], s, re.I):
+            return val
+    return dict(rules)["default"]
+html = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+cases = [
+    ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 MicroMessenger/8.0", html, "html"),
+    ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36", html, "html"),
+    ("clash-verge/v2.2.3", "*/*", "clash"),
+    ("mihomo.party/v1.7 (clash.meta)", "*/*", "clash"),
+    ("FlClash/v0.8.80 clash-verge Platform/android", "*/*", "clash"),
+    ("HiddifyNext/2.5.7 (android) like ClashMeta v2ray sing-box", "*/*", "vless"),
+    ("Shadowrocket/2070 CFNetwork/1568 Darwin/24.0", "*/*", "vless"),
+    ("v2rayN/7.10.0", "*/*", "vless"),
+    ("curl/8.5.0", "*/*", "vless"),
+    ("Go-http-client/1.1", "", "vless"),
+    ("Mozilla/5.0 (compatible; v2rayNG/1.9)", html, "vless"),
+    ("Mozilla/5.0 Chrome/131.0", "*/*", "vless"),
+]
+bad = [(ua, got, want) for ua, acc, want in cases if (got := fmt(ua, acc)) != want]
+for ua, got, want in bad:
+    print("    %s -> %s (want %s)" % (ua, got, want))
+sys.exit(1 if bad else 0)
+PYMAP
+    report $? "format map: browsers get the page, clients keep their formats"
+    grep -qF 'location ~ "^(/sub/[A-Za-z0-9_-]{24,128})/index\.html$" {' "${tmp}" \
+      && grep -qF 'try_files $uri $1/vless.txt =404;' "${tmp}" \
+      && grep -qF "Content-Security-Policy \"default-src 'none'" "${tmp}"
+    report $? "nginx serves the import page with a strict CSP and a text fallback"
 
     ok_v6=0
     while read -r in out; do
