@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 # Generate client-facing outputs: Clash/Mihomo YAML, VLESS URI, info file.
+#
+# Every user's client config is rendered by the same functions from the
+# node settings plus that user's UUID. The node-level files (CLASH_FILE,
+# VLESS_FILE, VLESS_URI_LIST_FILE, server-info.txt) are the primary user's.
 
-write_clash_config() {
+# render_clash_for_uuid UUID OUT
+render_clash_for_uuid() {
+  local out="$2"
+  local UUID="$1"
   TFO_YAML_VALUE="false"
   if is_true "${ENABLE_TFO}"; then
     TFO_YAML_VALUE="true"
@@ -16,30 +23,93 @@ write_clash_config() {
   fi
 
   # Header, then the selected DNS profile, then the rendered proxies.
-  render_template "${RAYLINK_TEMPLATES}/clash/base.yaml.tmpl" CLASH_IPV6 > "${CLASH_FILE}"
-  write_dns_config >> "${CLASH_FILE}"
+  render_template "${RAYLINK_TEMPLATES}/clash/base.yaml.tmpl" CLASH_IPV6 > "${out}"
+  write_dns_config >> "${out}"
   # PUBLIC_CLASH_HOST is the unbracketed client host (a PUBLIC_HOST domain, or
   # the raw IP — Clash wants a bare literal, not a bracketed IPv6).
   render_template "${RAYLINK_TEMPLATES}/clash/proxies.yaml.tmpl" \
     NODE_NAME PUBLIC_CLASH_HOST PORT UUID TFO_YAML_VALUE REALITY_SERVER_NAME FLOW CLIENT_FINGERPRINT PUBLIC_KEY SHORT_ID \
-    >> "${CLASH_FILE}"
+    >> "${out}"
+  chmod 644 "${out}"
+}
 
-  chmod 644 "${CLASH_FILE}"
+# vless_uri_for UUID: print the VLESS share link for a user.
+vless_uri_for() {
+  # PUBLIC_URI_HOST brackets IPv6 literals; equals PUBLIC_IP for IPv4/hostnames.
+  printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&fp=%s&pbk=%s&sid=%s&type=tcp&flow=%s#%s\n' \
+    "$1" "${PUBLIC_URI_HOST:-${PUBLIC_IP}}" "${PORT}" "${REALITY_SERVER_NAME}" "${CLIENT_FINGERPRINT}" \
+    "${PUBLIC_KEY}" "${SHORT_ID}" "${FLOW}" "$(urlencode "${NODE_NAME}")"
+}
+
+# The base64 URI list served to v2rayN / Shadowrocket / Hiddify / curl.
+# Trailing newline required by some subscription clients.
+_write_uri_list() {
+  { printf '%s\n' "$1" | base64_one_line; printf '\n'; } > "$2"
+  chmod 644 "$2"
+}
+
+# render_user_subscription_files UUID DIR: clash.yaml, vless, vless.txt.
+render_user_subscription_files() {
+  local dir="$2" uri
+  mkdir -p "${dir}"
+  render_clash_for_uuid "$1" "${dir}/clash.yaml"
+  uri="$(vless_uri_for "$1")"
+  _write_uri_list "${uri}" "${dir}/vless"
+  cp "${dir}/vless" "${dir}/vless.txt"
+  chmod 644 "${dir}/vless.txt"
+  chmod 755 "${dir}"
+}
+
+# Node-level files of the primary user (UUID).
+write_clash_config() {
+  render_clash_for_uuid "${UUID}" "${CLASH_FILE}"
 }
 
 assemble_vless_uri() {
-  URLENCODED_NODE_NAME="$(urlencode "${NODE_NAME}")"
-  # PUBLIC_URI_HOST brackets IPv6 literals; equals PUBLIC_IP for IPv4/hostnames.
-  VLESS_URI="vless://${UUID}@${PUBLIC_URI_HOST:-${PUBLIC_IP}}:${PORT}?encryption=none&security=reality&sni=${REALITY_SERVER_NAME}&fp=${CLIENT_FINGERPRINT}&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&type=tcp&flow=${FLOW}#${URLENCODED_NODE_NAME}"
+  VLESS_URI="$(vless_uri_for "${UUID}")"
   printf '%s\n' "${VLESS_URI}" > "${VLESS_FILE}"
   chmod 644 "${VLESS_FILE}"
 }
 
 write_uri_list_sub() {
-  # Trailing newline required by some subscription clients.
-  printf '%s\n' "${VLESS_URI}" | base64_one_line > "${VLESS_URI_LIST_FILE}"
-  printf '\n' >> "${VLESS_URI_LIST_FILE}"
-  chmod 644 "${VLESS_URI_LIST_FILE}"
+  _write_uri_list "${VLESS_URI}" "${VLESS_URI_LIST_FILE}"
+}
+
+# What the last install / health check detected, so `raylink user` and the
+# traffic timer can render links and the Xray config without re-detecting.
+RUNTIME_ENV_KEYS="PUBLIC_IP PUBLIC_IP_FAMILY PUBLIC_CLASH_HOST PUBLIC_URI_HOST PUBLIC_URL_HOST DNS_EFFECTIVE_PROFILE DNS_DETECTED_COUNTRY LISTEN_ADDRESS SUB_SCHEME"
+
+save_runtime_env() {
+  local -a kv=()
+  local k
+  for k in ${RUNTIME_ENV_KEYS}; do
+    kv+=("${k}" "${!k:-}")
+  done
+  write_kv_env_file "${RUNTIME_ENV_FILE}" "${kv[@]}"
+}
+
+load_runtime_env() {
+  [ -f "${RUNTIME_ENV_FILE}" ] || return 0
+  local k
+  for k in ${RUNTIME_ENV_KEYS}; do
+    printf -v "${k}" '%s' "$(load_kv_file_var "${RUNTIME_ENV_FILE}" "${k}")"
+  done
+}
+
+# Re-render the primary user's node-level outputs (after `raylink user`
+# changes): client files, subscription URLs in subscription.env, info file.
+refresh_primary_outputs() {
+  write_clash_config
+  assemble_vless_uri
+  write_uri_list_sub
+  SUBSCRIPTION_URL_UNIVERSAL=""
+  SUBSCRIPTION_URL_CLASH=""
+  SUBSCRIPTION_URL_VLESS=""
+  if is_true "${ENABLE_SUBSCRIPTION}" && [ -f "${SUB_ENV_FILE}" ]; then
+    _compute_subscription_urls
+    _write_subscription_env "${SUB_TLS_IDENTIFIER:-}"
+  fi
+  "${INFO_WRITER:-write_info_file}"
 }
 
 write_info_file() {
@@ -143,16 +213,21 @@ INFO_SUB_EOF
   chmod 644 "${CLASH_FILE}" "${VLESS_FILE}" "${VLESS_URI_LIST_FILE}"
 }
 
+# Install / health check: regenerate everything client-facing after the
+# public IP and Reality target were (re)detected.
 sync_client_outputs() {
   write_clash_config
   assemble_vless_uri
   write_uri_list_sub
-  users_sync_primary
 
   SUBSCRIPTION_URL_UNIVERSAL=""
   SUBSCRIPTION_URL_CLASH=""
   SUBSCRIPTION_URL_VLESS=""
   disable_subscription_site_if_disabled
   configure_subscription
-  write_info_file
+  save_runtime_env
+  # Every user's subscription files (the primary's included), orphan
+  # cleanup and the nginx traffic map.
+  users_render_outputs
+  "${INFO_WRITER:-write_info_file}"
 }

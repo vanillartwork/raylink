@@ -155,11 +155,12 @@ run_doctor() {
   fi
 
   # Users and traffic accounting
-  if [ -s "${USERS_DB}" ]; then
-    local n_users n_disabled
-    n_users="$(awk -F'\t' '!/^#/ && NF >= 9' "${USERS_DB}" | wc -l | tr -d ' ')"
-    n_disabled="$(awk -F'\t' '!/^#/ && $5 == "0"' "${USERS_DB}" | wc -l | tr -d ' ')"
-    _ok "Users: ${n_users} (${n_disabled} disabled) — sudo raylink user list"
+  if [ -s "${USERS_FILE}" ] && command -v jq >/dev/null 2>&1; then
+    local rows n_users n_inactive
+    rows="$(users_table)"
+    n_users="$(printf '%s\n' "${rows}" | awk -F'\t' 'NF >= 8' | wc -l | tr -d ' ')"
+    n_inactive="$(printf '%s\n' "${rows}" | awk -F'\t' 'NF >= 8 && $4 != "active"' | wc -l | tr -d ' ')"
+    _ok "Users: ${n_users} (${n_inactive} disabled or over quota) — sudo raylink user list"
   fi
   if is_true "${ENABLE_TRAFFIC_STATS:-true}"; then
     if systemctl is-active --quiet "${TRAFFIC_TIMER_NAME}"; then _ok "Traffic accounting timer active (${TRAFFIC_TIMER_NAME})"
@@ -205,12 +206,15 @@ _info_url() {
 run_info() {
   require_root
   _dr_load_saved_state
-  local uuid sub_uni sub_clash sub_token upstream_addr upstream_port
-  uuid="$(load_kv_file_var "${REALITY_ENV_FILE}" UUID)"
+  local uuid="" sub_uni sub_clash sub_token="" primary="" upstream_addr upstream_port
+  if [ -s "${USERS_FILE}" ] && command -v jq >/dev/null 2>&1; then
+    primary="$(users_primary_name)"
+    uuid="$(users_field "${primary}" uuid)"
+    sub_token="$(users_field "${primary}" token)"
+  fi
   if [ -f "${SUB_ENV_FILE}" ]; then
     sub_uni="$(load_kv_file_var "${SUB_ENV_FILE}" SUBSCRIPTION_URL_UNIVERSAL)"
     sub_clash="$(load_kv_file_var "${SUB_ENV_FILE}" SUBSCRIPTION_URL_CLASH)"
-    sub_token="$(load_kv_file_var "${SUB_ENV_FILE}" SUB_TOKEN)"
   fi
   _dr_detect
 
@@ -236,11 +240,10 @@ run_info() {
   else
     printf 'Subscription:   disabled\n'
   fi
-  printf 'UUID:           %s\n' "$(_info_secret "${uuid}")"
-  if [ -s "${USERS_DB}" ]; then
-    printf 'Users:          %s (primary: %s; see: sudo raylink user list)\n' \
-      "$(awk -F'\t' '!/^#/ && NF >= 9' "${USERS_DB}" | wc -l | tr -d ' ')" \
-      "$(users_primary_name 2>/dev/null || echo main)"
+  printf 'UUID:           %s (primary user %s)\n' "$(_info_secret "${uuid}")" "${primary:-?}"
+  if [ -n "${primary}" ]; then
+    printf 'Users:          %s (see: sudo raylink user list)\n' \
+      "$(jq -r '.users | length' "${USERS_FILE}")"
   fi
 
   if [ "${SHOW_SECRETS:-false}" != true ]; then

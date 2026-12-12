@@ -40,8 +40,8 @@ sudo env KEY=value raylink exit
 | `CLIENT_FINGERPRINT` | _(random from pool)_ | uTLS fingerprint |
 | `CLIENT_FINGERPRINT_POOL` | `chrome` | Pool to pick from when unset |
 | `FLOW` | `xtls-rprx-vision` | VLESS flow |
-| `RESET_REALITY_CREDENTIALS` | `false` | Regenerate UUID/keys/shortId |
-| `UUID` / `PRIVATE_KEY` / `PUBLIC_KEY` / `SHORT_ID` | _(generated)_ | Supply to pin values |
+| `RESET_REALITY_CREDENTIALS` | `false` | Regenerate the REALITY keys / short ID (changes every user's link; UUIDs are kept) |
+| `UUID` / `PRIVATE_KEY` / `PUBLIC_KEY` / `SHORT_ID` | _(generated)_ | Supply to pin values (`UUID` sets the primary user's, see [users](users.md)) |
 | `CHECK_REALITY_TARGET` | `true` | TLS 1.3 probe of the target |
 | `REALITY_CHECK_STRICT` | `false` | Abort if the probe fails |
 | `REALITY_SELF_TEST` | `true` | End-to-end local Reality test |
@@ -68,8 +68,8 @@ Aliases: `global`/`world`/`overseas` → `foreign`; `return`/`home`/`backhome`
 |---|---|---|
 | `ENABLE_SUBSCRIPTION` | `true` | Host subscription files via nginx |
 | `SUB_PORT` | `8080` | Subscription HTTP port (must differ from `PORT`) |
-| `SUB_TOKEN` | _(random 24-byte hex)_ | Subscription path token |
-| `RESET_SUB_TOKEN` | `false` | Regenerate the token |
+| `SUB_TOKEN` | _(random 24-byte hex)_ | The primary user's subscription path token |
+| `RESET_SUB_TOKEN` | `false` | Regenerate the primary user's token (others: `raylink user rotate`) |
 | `SUB_RATE_LIMIT` | `30r/m` | nginx `limit_req` rate |
 | `SUB_RATE_BURST` | `10` | nginx `limit_req` burst |
 

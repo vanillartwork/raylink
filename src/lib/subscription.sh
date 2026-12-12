@@ -31,22 +31,19 @@ configure_subscription() {
     return 0
   fi
 
-  local old_token old_sub_port old_sub_tls old_tls_ident old_dir
-  old_token=""
+  local old_sub_port old_sub_tls old_tls_ident
   old_sub_port=""
   old_sub_tls=""
   old_tls_ident=""
   if [ -f "${SUB_ENV_FILE}" ]; then
-    old_token="$(load_kv_file_var "${SUB_ENV_FILE}" SUB_TOKEN || true)"
     old_sub_port="$(load_kv_file_var "${SUB_ENV_FILE}" SUB_PORT || true)"
     old_sub_tls="$(load_kv_file_var "${SUB_ENV_FILE}" SUB_TLS || true)"
     old_tls_ident="$(load_kv_file_var "${SUB_ENV_FILE}" SUB_TLS_IDENTIFIER || true)"
   fi
 
-  if [ -z "${SUB_TOKEN}" ] && ! is_true "${RESET_SUB_TOKEN}"; then
-    [ -n "${old_token}" ] && SUB_TOKEN="${old_token}"
-    # Keep the saved port unless this run sets SUB_PORT explicitly.
-    [ -z "${SUB_PORT_WAS_SET:-}" ] && [ -n "${old_sub_port}" ] && SUB_PORT="${old_sub_port}"
+  # Keep the saved port unless this run sets SUB_PORT explicitly.
+  if [ -z "${SUB_PORT_WAS_SET:-}" ] && [ -n "${old_sub_port}" ]; then
+    SUB_PORT="${old_sub_port}"
   fi
   # Likewise keep the saved HTTPS mode, so a plain rerun does not silently
   # switch shared https:// links back to http://.
@@ -65,9 +62,11 @@ configure_subscription() {
     exit 1
   fi
 
-  SUB_TOKEN="${SUB_TOKEN:-$(openssl rand -hex 24)}"
+  # The printed links are the primary user's; tokens live in the user store
+  # (SUB_TOKEN / RESET_SUB_TOKEN inputs were applied to it at install).
+  SUB_TOKEN="$(users_field "$(users_primary_name)" token)"
   if ! validate_subscription_token "${SUB_TOKEN}"; then
-    echo "Invalid SUB_TOKEN. Use 24-128 characters: A-Z, a-z, 0-9, underscore, hyphen."
+    echo "Error: the primary user has no valid subscription token in ${USERS_FILE}." >&2
     exit 1
   fi
 
@@ -82,39 +81,16 @@ configure_subscription() {
   prepare_subscription_tls
   _compute_subscription_urls
 
-  # Remove the old token directory when the token changes.
-  if [ -n "${old_token}" ] && [ "${old_token}" != "${SUB_TOKEN}" ]; then
-    if validate_subscription_token "${old_token}"; then
-      old_dir="${SUB_ROOT}/sub/${old_token}"
-      rm -rf "${old_dir}"
-    else
-      echo "Warning: old SUB_TOKEN has invalid format; skip old token directory cleanup."
-    fi
-  fi
+  # Every user's files under ${SUB_ROOT}/sub/<token>/ are written afterwards
+  # by users_render_outputs (sync_client_outputs).
+  mkdir -p "${SUB_ROOT}/sub"
+  chmod 755 "${SUB_ROOT}" "${SUB_ROOT}/sub"
 
-  mkdir -p "${SUB_DIR}"
-
-  # Mihomo/Clash subscription file.
-  cp "${CLASH_FILE}" "${SUB_DIR}/clash.yaml"
-  chmod 644 "${SUB_DIR}/clash.yaml"
-
-  # Universal URI-list endpoint.
-  cp "${VLESS_URI_LIST_FILE}" "${SUB_DIR}/vless"
-  chmod 644 "${SUB_DIR}/vless"
-
-  # Plain-text compatible alias.
-  cp "${VLESS_URI_LIST_FILE}" "${SUB_DIR}/vless.txt"
-  chmod 644 "${SUB_DIR}/vless.txt"
-
-  chmod 755 "${SUB_ROOT}" "${SUB_ROOT}/sub" "${SUB_DIR}"
-
-  # Save token/port now so a failed certificate step below does not lose them;
-  # rewritten with the final certificate state at the end.
+  # Save port / mode now so a failed certificate step below does not lose
+  # them; rewritten with the final certificate state at the end.
   _write_subscription_env "${old_tls_ident}"
 
-  # Users: keep the primary row on this token, and write the per-user
-  # traffic map the site includes (it must exist before nginx -t).
-  users_sync_primary
+  # The site includes the per-user traffic map; it must exist before nginx -t.
   write_users_userinfo_map
 
   _apply_subscription_site
@@ -149,16 +125,12 @@ configure_subscription() {
   fi
 
   _write_subscription_env "${SUB_TLS_IDENTIFIER:-}"
-
-  # Extra users' links follow the freshly generated primary outputs.
-  write_user_subscriptions
 }
 
 _compute_subscription_urls() {
   # PUBLIC_URL_HOST brackets IPv6 literals; equals PUBLIC_IP for IPv4/hostnames.
   local url_host="${PUBLIC_URL_HOST:-${PUBLIC_IP}}"
   local base_url="${SUB_SCHEME}://${url_host}:${SUB_PORT}/sub/${SUB_TOKEN}"
-  SUB_DIR="${SUB_ROOT}/sub/${SUB_TOKEN}"
   SUBSCRIPTION_URL_UNIVERSAL="${base_url}"
   SUBSCRIPTION_URL_CLASH="${base_url}/clash.yaml"
   # Legacy alias kept in subscription.env.
@@ -225,9 +197,10 @@ set_subscription_profile_name() {
   SUB_PROFILE_FILENAME="$(urlencode "${name}")"
 }
 
+# Port, HTTPS state and the primary user's links. Tokens themselves live in
+# the user store.
 _write_subscription_env() {
   write_kv_env_file "${SUB_ENV_FILE}" \
-    SUB_TOKEN "${SUB_TOKEN}" \
     SUB_PORT "${SUB_PORT}" \
     SUB_TLS "${SUB_TLS}" \
     SUB_TLS_IDENTIFIER "${1:-}" \

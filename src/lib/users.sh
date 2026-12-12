@@ -1,33 +1,46 @@
 #!/usr/bin/env bash
-# Users: one primary user plus optional extra users.
+# Users: everyone who can connect to this node, each with their own UUID,
+# subscription link, traffic counter and optional quota.
 #
-# The primary user is the node's original identity: the UUID in reality.env
-# and the subscription token in subscription.env. Install, the health check
-# and every printed link keep working on the primary user exactly as before.
-# Extra users each get their own UUID, subscription link, traffic counter
-# and an optional traffic quota; `raylink user ...` manages them on the
-# server.
+# The node itself (reality.env) only holds shared settings: REALITY keys,
+# camouflage target, ports. Every user identity lives in the user store, and
+# all users are rendered the same way. One user is the "primary" user: that
+# is only a pointer to whose links the installer, server-info.txt and
+# `raylink info` show. The primary user has no quota and cannot be disabled
+# or deleted.
 #
-# Store: ${USERS_DB}, one tab-separated line per user ("#" lines are comments):
-#   name  uuid  token  role  enabled  quota  up  down  reason
-#   role    = primary | user
-#   enabled = 1 | 0
-#   quota   = bytes, 0 = unlimited (the primary user is never limited)
-#   up/down = bytes counted since the last reset
-#   reason  = - | manual | quota   (why a user is disabled)
-#   token   = subscription token, "-" if none
+# Files (root-only):
+#   ${USERS_FILE}  declared state, changed only by install and `raylink user`:
+#     { "version": 1, "primary": "main", "reset_day": 0, "last_reset": "",
+#       "users": { "main": { "uuid": "...", "token": "...", "enabled": true,
+#                            "quota": 0, "created": 1765000000 } } }
+#     reset_day:  monthly counter reset day (1-28), 0 = never
+#     last_reset: YYYY-MM of the last monthly reset
+#     quota:      bytes, 0 = unlimited
+#   ${USAGE_FILE}  traffic counters, rewritten by the traffic timer:
+#     { "main": { "up": 0, "down": 0 } }
+#
+# A user's status is derived, never stored:
+#   active      the primary user, or enabled and under quota
+#   disabled    turned off by hand (`raylink user disable`)
+#   over_quota  quota reached (back to active once the quota is raised or the
+#               counters are reset)
+#
+# Every change goes through users_reconcile, which brings Xray, the
+# per-user subscription files, the nginx traffic map and the primary user's
+# outputs in line with the store.
 
 # ---------------------------------------------------------------- store ----
 
-_users_db_exists() { [ -s "${USERS_DB:-}" ]; }
+_users_store_exists() { [ -s "${USERS_FILE:-}" ]; }
 
 # Serialize every writer (install, health check, the traffic timer, user
 # commands). Re-entrant within one process; released when the process exits.
 users_lock() {
   [ -n "${USERS_LOCKED:-}" ] && return 0
   command -v flock >/dev/null 2>&1 || return 0
-  mkdir -p "$(dirname "${USERS_DB}")"
-  exec 9>"$(dirname "${USERS_DB}")/users.lock"
+  mkdir -p "$(dirname "${USERS_FILE}")"
+  exec 9>"$(dirname "${USERS_FILE}")/users.lock"
   if ! flock -w 120 9; then
     echo "Error: another RayLink user operation is still running." >&2
     exit 1
@@ -35,80 +48,162 @@ users_lock() {
   USERS_LOCKED=1
 }
 
+# _json_update FILE FILTER [jq args...]: rewrite FILE through jq, atomically.
+_json_update() {
+  local file="$1" filter="$2" tmp
+  shift 2
+  tmp="$(mktemp "${file}.XXXXXX")"
+  if ! jq "$@" "${filter}" "${file}" > "${tmp}"; then
+    rm -f "${tmp}"
+    echo "Error: failed to update ${file}." >&2
+    exit 1
+  fi
+  chmod 600 "${tmp}"
+  mv -f "${tmp}" "${file}"
+}
+
+_users_update() { _json_update "${USERS_FILE}" "$@"; }
+
+_usage_update() {
+  if [ ! -s "${USAGE_FILE}" ]; then
+    printf '{}\n' > "${USAGE_FILE}"
+    chmod 600 "${USAGE_FILE}"
+  fi
+  _json_update "${USAGE_FILE}" "$@"
+}
+
+# One tab-separated row per user, primary first:
+#   name  uuid  token  status  quota  up  down  is_primary
+# Every field is non-empty (bash `read` collapses consecutive tabs).
+users_table() {
+  _users_store_exists || return 0
+  local usage='{}'
+  if [ -s "${USAGE_FILE:-}" ]; then
+    usage="$(cat "${USAGE_FILE}")"
+  fi
+  jq -r --argjson u "${usage}" '
+    .primary as $p
+    | (.users | to_entries) as $all
+    | ([$all[] | select(.key == $p)] + [$all[] | select(.key != $p)])[]
+    | .key as $n | .value as $v
+    | ($u[$n].up // 0) as $up | ($u[$n].down // 0) as $down
+    | (if $n == $p then "active"
+       elif ($v.enabled | not) then "disabled"
+       elif (($v.quota // 0) > 0 and ($up + $down) >= $v.quota) then "over_quota"
+       else "active" end) as $st
+    | [$n, $v.uuid, $v.token, $st, ($v.quota // 0), $up, $down, (if $n == $p then 1 else 0 end)]
+    | map(tostring) | @tsv
+  ' "${USERS_FILE}"
+}
+
 users_primary_name() {
-  _users_db_exists || return 1
-  awk -F'\t' '$4 == "primary" { print $1; exit }' "${USERS_DB}"
+  _users_store_exists || return 1
+  jq -r '.primary' "${USERS_FILE}"
 }
 
-# "name<TAB>uuid" for every enabled extra user.
-users_enabled_extra() {
-  _users_db_exists || return 0
-  awk -F'\t' '$4 == "user" && $5 == "1" { print $1 "\t" $2 }' "${USERS_DB}"
-}
-
-# users_get NAME: sets U_NAME U_UUID U_TOKEN U_ROLE U_ENABLED U_QUOTA U_UP U_DOWN U_REASON.
+# users_get NAME: sets U_NAME U_UUID U_TOKEN U_STATUS U_QUOTA U_UP U_DOWN U_PRIMARY.
 users_get() {
   local line
-  _users_db_exists || return 1
-  line="$(awk -F'\t' -v n="$1" '!/^#/ && $1 == n { print; exit }' "${USERS_DB}")"
+  line="$(users_table | awk -F'\t' -v n="$1" '$1 == n { print; exit }')"
   [ -n "${line}" ] || return 1
-  IFS=$'\t' read -r U_NAME U_UUID U_TOKEN U_ROLE U_ENABLED U_QUOTA U_UP U_DOWN U_REASON <<< "${line}"
+  IFS=$'\t' read -r U_NAME U_UUID U_TOKEN U_STATUS U_QUOTA U_UP U_DOWN U_PRIMARY <<< "${line}"
 }
 
-# Rewrite the store through an awk program (comment lines pass through).
-# Usage: _users_rewrite 'PROGRAM' [-v k=v ...]
-_users_rewrite() {
-  local prog="$1" tmp
-  shift
-  tmp="$(mktemp "${USERS_DB}.XXXXXX")"
-  awk -F'\t' -v OFS='\t' "$@" "/^#/ { print; next } ${prog}" "${USERS_DB}" > "${tmp}"
-  chmod 600 "${tmp}"
-  mv -f "${tmp}" "${USERS_DB}"
+# users_field NAME FIELD: one stored field (uuid, token, enabled, quota).
+users_field() {
+  jq -r --arg n "$1" --arg f "$2" '.users[$n][$f] // empty' "${USERS_FILE}"
 }
 
-_users_col() {
-  case "$1" in
-    name) echo 1 ;; uuid) echo 2 ;; token) echo 3 ;; role) echo 4 ;; enabled) echo 5 ;;
-    quota) echo 6 ;; up) echo 7 ;; down) echo 8 ;; reason) echo 9 ;;
-  esac
-}
+# ------------------------------------------------- create / migrate ----
 
-# users_set NAME FIELD VALUE
-users_set() {
-  _users_rewrite '$1 == n { $c = v } { print }' -v n="$1" -v c="$(_users_col "$2")" -v v="$3"
-}
+# Create the store on first use. The first user takes the node's existing
+# identity, so links that already work keep working:
+#   UUID:  $1 (UUID given this run) > UUID saved in reality.env > new
+#   token: SUB_TOKEN saved in subscription.env > new
+# A store from the earlier tab-separated format (users.db) is converted.
+users_ensure_store() {
+  _users_store_exists && return 0
+  users_lock
+  _users_store_exists && return 0
+  mkdir -p "$(dirname "${USERS_FILE}")"
 
-# Create the store with the primary user (UUID / SUB_TOKEN of this node).
-users_init_store() {
-  _users_db_exists && return 0
-  [ -n "${UUID:-}" ] || return 0
-  local token="${SUB_TOKEN:-}"
-  if [ -z "${token}" ] && [ -f "${SUB_ENV_FILE}" ]; then
+  if [ -s "${USERS_DB:-}" ]; then
+    _users_migrate_tsv
+    return 0
+  fi
+
+  local name="${PRIMARY_USER_NAME:-main}" uuid="${1:-}" token=""
+  [ -n "${uuid}" ] || uuid="$(load_kv_file_var "${REALITY_ENV_FILE}" UUID 2>/dev/null || true)"
+  if [ -f "${SUB_ENV_FILE}" ]; then
     token="$(load_kv_file_var "${SUB_ENV_FILE}" SUB_TOKEN 2>/dev/null || true)"
   fi
-  mkdir -p "$(dirname "${USERS_DB}")"
-  {
-    printf '# RayLink users (tab-separated): name uuid token role enabled quota_bytes up_bytes down_bytes reason\n'
-    printf '%s\t%s\t%s\tprimary\t1\t0\t0\t0\t-\n' "${PRIMARY_USER_NAME:-main}" "${UUID}" "${token:--}"
-  } > "${USERS_DB}"
-  chmod 600 "${USERS_DB}"
+  _users_new_credentials "${name}"
+  [ -n "${uuid}" ] || uuid="${NEW_UUID}"
+  validate_subscription_token "${token}" || token="${NEW_TOKEN}"
+
+  jq -n --arg n "${name}" --arg u "${uuid}" --arg t "${token}" --argjson now "$(date +%s)" '
+    { version: 1, primary: $n, reset_day: 0, last_reset: "",
+      users: { ($n): { uuid: $u, token: $t, enabled: true, quota: 0, created: $now } } }
+  ' > "${USERS_FILE}"
+  chmod 600 "${USERS_FILE}"
+  if [ ! -s "${USAGE_FILE}" ]; then
+    printf '{}\n' > "${USAGE_FILE}"
+    chmod 600 "${USAGE_FILE}"
+  fi
 }
 
-# Keep the primary row in step with reality.env / subscription.env (they
-# change on RESET_REALITY_CREDENTIALS / RESET_SUB_TOKEN). Called by install
-# and the health check.
-users_sync_primary() {
-  [ -n "${UUID:-}" ] || return 0
-  users_lock
-  users_init_store
-  local name
-  name="$(users_primary_name)" || return 0
-  users_get "${name}" || return 0
-  if [ "${U_UUID}" != "${UUID}" ]; then
-    users_set "${name}" uuid "${UUID}"
+# users.db rows: name uuid token role enabled quota up down reason
+_users_migrate_tsv() {
+  local day last now
+  day="$(load_kv_file_var "${USERS_ENV_FILE}" TRAFFIC_RESET_DAY 2>/dev/null || true)"
+  last="$(load_kv_file_var "${USERS_ENV_FILE}" LAST_RESET_PERIOD 2>/dev/null || true)"
+  now="$(date +%s)"
+  jq -Rn --arg rd "${day:-0}" --arg lr "${last}" --argjson now "${now}" '
+    [inputs | select(startswith("#") | not) | split("\t") | select(length >= 9)] as $rows
+    | { version: 1,
+        primary: ([$rows[] | select(.[3] == "primary") | .[0]][0] // "main"),
+        reset_day: ($rd | tonumber? // 0),
+        last_reset: $lr,
+        users: (reduce $rows[] as $r ({};
+          .[$r[0]] = { uuid: $r[1], token: $r[2],
+                       enabled: (($r[4] == "1") or ($r[8] != "manual")),
+                       quota: ($r[5] | tonumber), created: $now })) }
+  ' < "${USERS_DB}" > "${USERS_FILE}"
+  jq -Rn '
+    [inputs | select(startswith("#") | not) | split("\t") | select(length >= 9)]
+    | reduce .[] as $r ({}; .[$r[0]] = { up: ($r[6] | tonumber), down: ($r[7] | tonumber) })
+  ' < "${USERS_DB}" > "${USAGE_FILE}"
+  chmod 600 "${USERS_FILE}" "${USAGE_FILE}"
+
+  # The old format allowed "-" for a primary user without a token.
+  local p
+  p="$(users_primary_name)"
+  if ! validate_subscription_token "$(users_field "${p}" token)"; then
+    _users_new_credentials "${p}"
+    _users_update '.users[$n].token = $t' --arg n "${p}" --arg t "${NEW_TOKEN}"
   fi
-  if [ -n "${SUB_TOKEN:-}" ] && [ "${U_TOKEN}" != "${SUB_TOKEN}" ]; then
-    users_set "${name}" token "${SUB_TOKEN}"
+  mv -f "${USERS_DB}" "${USERS_DB}.migrated"
+  echo "Converted ${USERS_DB} to ${USERS_FILE}."
+}
+
+# Install-time inputs that target the primary user: UUID=..., SUB_TOKEN=...,
+# RESET_SUB_TOKEN=true. ($1 = UUID given this run, $2 = SUB_TOKEN given.)
+users_apply_install_inputs() {
+  local p
+  p="$(users_primary_name)"
+  if [ -n "${1:-}" ]; then
+    _users_update '.users[$n].uuid = $u' --arg n "${p}" --arg u "$1"
+  fi
+  if [ -n "${2:-}" ]; then
+    if ! validate_subscription_token "$2"; then
+      echo "Invalid SUB_TOKEN. Use 24-128 characters: A-Z, a-z, 0-9, underscore, hyphen." >&2
+      exit 1
+    fi
+    _users_update '.users[$n].token = $t' --arg n "${p}" --arg t "$2"
+  elif is_true "${RESET_SUB_TOKEN:-false}"; then
+    _users_new_credentials "${p}"
+    _users_update '.users[$n].token = $t' --arg n "${p}" --arg t "${NEW_TOKEN}"
+    echo "Subscription token of the primary user (${p}) regenerated."
   fi
 }
 
@@ -126,11 +221,9 @@ _users_new_uuid() {
   fi
 }
 
-# Fresh UUID + subscription token in NEW_UUID / NEW_TOKEN. Never returns an
-# empty value: the store is tab-separated and `read` collapses consecutive
-# tabs, so an empty field would shift the whole row.
+# Fresh UUID + subscription token in NEW_UUID / NEW_TOKEN; never empty.
 _users_new_credentials() {
-  NEW_UUID="$(_users_new_uuid 2>/dev/null || true)"
+  NEW_UUID="$(_users_new_uuid 2>/dev/null | tr -d ' \r\n\t' || true)"
   NEW_TOKEN="$(openssl rand -hex 24)"
   if ! printf '%s' "${NEW_UUID}" | grep -Eq '^[0-9a-fA-F-]{36}$' || ! validate_subscription_token "${NEW_TOKEN}"; then
     echo "Error: could not generate a UUID / token for $1." >&2
@@ -170,52 +263,139 @@ _users_reload_nginx() {
   nginx -t >/dev/null 2>&1 && systemctl reload nginx
 }
 
-# --------------------------------------------------- subscription output ----
+# ---------------------------------------------------------- node state ----
 
-# Extra users' subscription files, derived from the primary user's freshly
-# generated client files by swapping in each user's UUID. Runs after the
-# primary outputs are (re)generated, so IP / Reality changes reach everyone.
-write_user_subscriptions() {
+# Everything rendering needs, without re-detecting the public IP: node keys
+# (reality.env), the primary user's UUID, the upstream (relay), and the
+# client-facing host / listen address / DNS profile the last install or
+# health check detected (runtime.env).
+_users_load_runtime() {
+  # Always re-read: a command may just have changed the primary user.
+  UUID=""
+  load_existing_reality_credentials_for_healthcheck
+  if [ -n "${UPSTREAM_ENV_FILE:-}" ]; then
+    _load_saved_upstream
+    _apply_upstream_defaults
+  fi
+  load_runtime_env
+  if [ -f "${SUB_ENV_FILE}" ]; then
+    local v
+    v="$(load_kv_file_var "${SUB_ENV_FILE}" SUB_PORT)"; [ -n "${v}" ] && SUB_PORT="${v}"
+    v="$(load_kv_file_var "${SUB_ENV_FILE}" SUB_TLS)"; [ -n "${v}" ] && SUB_TLS="${v}"
+    SUB_TLS_IDENTIFIER="$(load_kv_file_var "${SUB_ENV_FILE}" SUB_TLS_IDENTIFIER)"
+  fi
+  SUB_TOKEN="$(users_field "$(users_primary_name)" token)"
+}
+
+# ------------------------------------------------------- traffic & quota ----
+
+# Add Xray's per-user counters to usage.json and zero them in Xray.
+_users_collect_stats() {
+  is_true "${ENABLE_TRAFFIC_STATS:-true}" || return 0
+  _users_store_exists || return 0
+  [ -x "${XRAY_BIN}" ] || return 0
+  systemctl is-active --quiet "${XRAY_SERVICE}" || return 0
+  users_lock
+
+  local raw deltas
+  if ! raw="$("${XRAY_BIN}" api statsquery --server="${XRAY_API_LISTEN}" -pattern 'user>>>' -reset 2>/dev/null)"; then
+    echo "Warning: could not read traffic stats from Xray at ${XRAY_API_LISTEN}." >&2
+    return 0
+  fi
+  # Stat names look like: user>>>NAME@raylink>>>traffic>>>uplink
+  deltas="$(printf '%s' "${raw}" | jq -c '
+    [ .stat[]? | (.name | split(">>>")) as $p
+      | select($p[0] == "user" and ($p[1] | endswith("@raylink")))
+      | { n: ($p[1] | sub("@raylink$"; "")),
+          k: (if $p[3] == "uplink" then "up" else "down" end),
+          v: ((.value // 0) | tonumber) } ]
+    | reduce .[] as $s ({}; .[$s.n][$s.k] += $s.v)
+  ' 2>/dev/null || true)"
+  case "${deltas}" in ''|'{}') return 0 ;; esac
+  _usage_update '
+    reduce ($d | to_entries[]) as $e (.;
+      .[$e.key].up = ((.[$e.key].up // 0) + ($e.value.up // 0))
+      | .[$e.key].down = ((.[$e.key].down // 0) + ($e.value.down // 0)))
+  ' --argjson d "${deltas}"
+}
+
+# Zero every counter once a month on reset_day.
+_users_monthly_reset() {
+  local day last period
+  day="$(jq -r '.reset_day // 0' "${USERS_FILE}")"
+  [ "${day}" -gt 0 ] 2>/dev/null || return 0
+  period="$(date +%Y-%m)"
+  last="$(jq -r '.last_reset // ""' "${USERS_FILE}")"
+  if [ "$(date +%-d)" -ge "${day}" ] && [ "${last}" != "${period}" ]; then
+    echo "Monthly traffic reset (day ${day})."
+    _usage_update 'map_values({ up: 0, down: 0 })'
+    _users_update '.last_reset = $p' --arg p "${period}"
+  fi
+}
+
+# --------------------------------------------------------------- render ----
+
+# Every user's subscription files under SUB_ROOT/sub/<token>/, rendered the
+# same way; directories of tokens no longer in the store (deleted or rotated
+# users) are removed; the nginx traffic map is rewritten (nginx reloaded only
+# when it changed).
+users_render_outputs() {
   is_true "${ENABLE_SUBSCRIPTION:-false}" || return 0
-  _users_db_exists || return 0
-  [ -f "${CLASH_FILE}" ] && [ -f "${VLESS_FILE}" ] || return 0
+  _users_store_exists || return 0
+  users_lock
 
-  local primary_uuid vless_uri name uuid token role dir
-  primary_uuid="${UUID:-$(load_kv_file_var "${REALITY_ENV_FILE}" UUID)}"
-  [ -n "${primary_uuid}" ] || return 0
-  vless_uri="$(head -n 1 "${VLESS_FILE}")"
+  local rows name uuid token tokens=" " d b
+  rows="$(users_table)"
+  if [ -z "${rows}" ]; then
+    echo "Warning: no users in ${USERS_FILE}; subscription files left untouched." >&2
+    return 0
+  fi
+  mkdir -p "${SUB_ROOT}/sub"
+  chmod 755 "${SUB_ROOT}" "${SUB_ROOT}/sub"
 
-  while IFS=$'\t' read -r name uuid token role _; do
-    case "${name}" in '#'*|'') continue ;; esac
-    [ "${role}" = user ] || continue
+  while IFS=$'\t' read -r name uuid token _; do
     validate_subscription_token "${token}" || continue
-    dir="${SUB_ROOT}/sub/${token}"
-    mkdir -p "${dir}"
-    sed "s/${primary_uuid}/${uuid}/g" "${CLASH_FILE}" > "${dir}/clash.yaml"
-    { printf '%s\n' "${vless_uri//${primary_uuid}/${uuid}}" | base64_one_line; printf '\n'; } > "${dir}/vless"
-    cp "${dir}/vless" "${dir}/vless.txt"
-    chmod 644 "${dir}/clash.yaml" "${dir}/vless" "${dir}/vless.txt"
-    chmod 755 "${dir}"
-  done < "${USERS_DB}"
+    render_user_subscription_files "${uuid}" "${SUB_ROOT}/sub/${token}"
+    tokens+="${token} "
+  done <<< "${rows}"
+
+  for d in "${SUB_ROOT}/sub"/*; do
+    [ -d "${d}" ] || continue
+    b="$(basename "${d}")"
+    validate_subscription_token "${b}" || continue
+    case "${tokens}" in
+      *" ${b} "*) ;;
+      *) rm -rf "${SUB_ROOT:?}/sub/${b}" ;;
+    esac
+  done
+
+  write_users_userinfo_map
+  if [ "${USERS_USERINFO_CHANGED}" = true ]; then
+    _users_reload_nginx || true
+  fi
 }
 
 # nginx map: subscription path -> "subscription-userinfo" header value, so
-# clients show used / total traffic. Sets USERS_USERINFO_CHANGED=true when
-# the file content changed (the caller reloads nginx).
+# clients show used (and total, when there is a quota) traffic. Sets
+# USERS_USERINFO_CHANGED=true when the file content changed.
 write_users_userinfo_map() {
   USERS_USERINFO_CHANGED=false
   is_true "${ENABLE_SUBSCRIPTION:-false}" || return 0
-  local tmp
+  local tmp name token quota up down
   tmp="$(mktemp)"
   {
     echo "# Managed by RayLink: per-user traffic for the subscription-userinfo header."
     echo "map \$uri \$${SUB_LIMIT_ZONE}_userinfo {"
     echo '    default "";'
-    if _users_db_exists; then
-      awk -F'\t' '!/^#/ && $3 ~ /^[A-Za-z0-9_-]+$/ {
-        printf "    ~^/sub/%s(/|$) \"upload=%s; download=%s; total=%s\";\n", $3, $7, $8, $6
-      }' "${USERS_DB}"
-    fi
+    while IFS=$'\t' read -r name _ token _ quota up down _; do
+      [ -n "${name}" ] || continue
+      validate_subscription_token "${token}" || continue
+      if [ "${quota}" -gt 0 ] 2>/dev/null; then
+        printf '    ~^/sub/%s(/|$) "upload=%s; download=%s; total=%s";\n' "${token}" "${up}" "${down}" "${quota}"
+      else
+        printf '    ~^/sub/%s(/|$) "upload=%s; download=%s";\n' "${token}" "${up}" "${down}"
+      fi
+    done <<< "$(users_table)"
     echo "}"
   } > "${tmp}"
   mkdir -p "$(dirname "${SUB_USERINFO_FILE}")"
@@ -226,169 +406,126 @@ write_users_userinfo_map() {
   rm -f "${tmp}"
 }
 
-_users_refresh_subscriptions() {
-  is_true "${ENABLE_SUBSCRIPTION:-false}" || return 0
-  [ -f "${SUB_ENV_FILE}" ] || return 0
-  write_user_subscriptions
-  write_users_userinfo_map
-  if [ "${USERS_USERINFO_CHANGED}" = true ]; then
-    _users_reload_nginx || true
-  fi
+# ------------------------------------------------------------ reconcile ----
+
+# Bring Xray, every user's subscription files, the nginx traffic map and the
+# primary user's outputs in line with the store. Commands only change the
+# store and then call this. --restart forces an Xray restart (ends every
+# open connection).
+users_reconcile() {
+  local force_restart=false
+  [ "${1:-}" = --restart ] && force_restart=true
+  _users_load_runtime
+  _users_monthly_reset
+  _users_reconcile_xray "${force_restart}"
+  users_render_outputs
+  refresh_primary_outputs
 }
 
-# ------------------------------------------------------- traffic & quota ----
-
-# Add Xray's per-user counters to the store and zero them in Xray.
-_users_collect_stats() {
-  is_true "${ENABLE_TRAFFIC_STATS:-true}" || return 0
-  _users_db_exists || return 0
-  [ -x "${XRAY_BIN}" ] || return 0
-  systemctl is-active --quiet "${XRAY_SERVICE}" || return 0
-
-  local raw deltas tmp
-  if ! raw="$("${XRAY_BIN}" api statsquery --server="${XRAY_API_LISTEN}" -pattern 'user>>>' -reset 2>/dev/null)"; then
-    echo "Warning: could not read traffic stats from Xray at ${XRAY_API_LISTEN}." >&2
-    return 0
-  fi
-  deltas="$(printf '%s' "${raw}" | jq -r '.stat[]? | [.name, ((.value // 0) | tonumber)] | @tsv' 2>/dev/null || true)"
-  [ -n "${deltas}" ] || return 0
-
-  tmp="$(mktemp)"
-  printf '%s\n' "${deltas}" > "${tmp}"
-  local new
-  new="$(mktemp "${USERS_DB}.XXXXXX")"
-  # Stat names look like: user>>>NAME@raylink>>>traffic>>>uplink
-  awk -F'\t' -v OFS='\t' '
-    NR == FNR {
-      split($1, p, ">>>"); n = p[2]; sub(/@raylink$/, "", n)
-      if (p[4] == "uplink") up[n] += $2; else if (p[4] == "downlink") dn[n] += $2
-      next
-    }
-    /^#/ { print; next }
-    { $7 = sprintf("%.0f", $7 + up[$1]); $8 = sprintf("%.0f", $8 + dn[$1]); print }
-  ' "${tmp}" "${USERS_DB}" > "${new}"
-  chmod 600 "${new}"
-  mv -f "${new}" "${USERS_DB}"
-  rm -f "${tmp}"
+# Clients ("email<TAB>id") of the client-facing inbound in an Xray config.
+_users_config_clients() {
+  jq -r --arg t "${XRAY_INBOUND_TAG}" \
+    '.inbounds[]? | select(.tag == $t) | .settings.clients[]? | "\(.email // "")\t\(.id)"' "$1" 2>/dev/null | sort
 }
 
-# Monthly reset (TRAFFIC_RESET_DAY) and quota enforcement. Returns 0 when
-# the set of enabled users changed, 1 otherwise, and lists the names in
-# USERS_NEWLY_ENABLED / USERS_NEWLY_DISABLED (space-separated).
-_users_reconcile() {
-  USERS_NEWLY_ENABLED=""
-  USERS_NEWLY_DISABLED=""
-  _users_db_exists || return 1
-  local before after day period last n
-  before="$(users_enabled_extra | cut -f1)"
-
-  day="$(load_kv_file_var "${USERS_ENV_FILE}" TRAFFIC_RESET_DAY 2>/dev/null || true)"
-  if printf '%s' "${day}" | grep -Eq '^[1-9][0-9]?$'; then
-    period="$(date +%Y-%m)"
-    last="$(load_kv_file_var "${USERS_ENV_FILE}" LAST_RESET_PERIOD 2>/dev/null || true)"
-    if [ "$(date +%-d)" -ge "${day}" ] && [ "${last}" != "${period}" ]; then
-      echo "Monthly traffic reset (day ${day})."
-      _users_rewrite '{ $7 = 0; $8 = 0; print }'
-      _users_env_set LAST_RESET_PERIOD "${period}"
-    fi
-  fi
-
-  # Disable users over quota; re-enable quota-disabled users back under it.
-  _users_rewrite '
-    $4 == "user" && $5 == "1" && $6 > 0 && $7 + $8 >= $6 { $5 = 0; $9 = "quota" }
-    $4 == "user" && $5 == "0" && $9 == "quota" && ($6 == 0 || $7 + $8 < $6) { $5 = 1; $9 = "-" }
-    { print }'
-
-  after="$(users_enabled_extra | cut -f1)"
-  for n in ${after}; do
-    printf '%s\n' "${before}" | grep -qxF "${n}" || USERS_NEWLY_ENABLED="${USERS_NEWLY_ENABLED:+${USERS_NEWLY_ENABLED} }${n}"
-  done
-  for n in ${before}; do
-    printf '%s\n' "${after}" | grep -qxF "${n}" || USERS_NEWLY_DISABLED="${USERS_NEWLY_DISABLED:+${USERS_NEWLY_DISABLED} }${n}"
-  done
-  [ -n "${USERS_NEWLY_ENABLED}${USERS_NEWLY_DISABLED}" ]
+# Everything except the client list, for spotting non-user changes.
+_users_config_rest() {
+  jq -S --arg t "${XRAY_INBOUND_TAG}" \
+    '(.inbounds[]? | select(.tag == $t) | .settings.clients) |= []' "$1" 2>/dev/null
 }
 
-# Apply what _users_reconcile changed. A quota cutoff restarts Xray: removing
-# a user through the API only blocks new connections, while a restart also
-# ends the ones already open, so the cutoff is immediate. Users coming back
-# (quota raised, counters reset) are added live without a restart.
-_users_apply_reconcile() {
-  if [ -n "${USERS_NEWLY_DISABLED:-}" ]; then
-    echo "Quota reached: ${USERS_NEWLY_DISABLED}. Restarting Xray so the cutoff is immediate."
-    users_apply_xray
-  elif [ -n "${USERS_NEWLY_ENABLED:-}" ]; then
-    # shellcheck disable=SC2086
-    users_apply_live add ${USERS_NEWLY_ENABLED}
-  fi
+_users_install_config() {
+  cp "$1" "${XRAY_CONFIG}"
+  chown root:"${XRAY_SERVICE_GROUP}" "${XRAY_CONFIG}" 2>/dev/null || true
+  chmod 640 "${XRAY_CONFIG}"
 }
 
-_users_env_set() {
-  local key="$1" value="$2" day last
-  day="$(load_kv_file_var "${USERS_ENV_FILE}" TRAFFIC_RESET_DAY 2>/dev/null || true)"
-  last="$(load_kv_file_var "${USERS_ENV_FILE}" LAST_RESET_PERIOD 2>/dev/null || true)"
-  case "${key}" in
-    TRAFFIC_RESET_DAY) day="${value}" ;;
-    LAST_RESET_PERIOD) last="${value}" ;;
-  esac
-  write_kv_env_file "${USERS_ENV_FILE}" TRAFFIC_RESET_DAY "${day:-0}" LAST_RESET_PERIOD "${last}"
-}
-
-_users_load_runtime() {
-  load_existing_reality_credentials_for_healthcheck
-  if [ -n "${UPSTREAM_ENV_FILE:-}" ]; then
-    _load_saved_upstream
-    _apply_upstream_defaults
-  fi
-  # User commands and the traffic timer do not re-detect the public IP, so
-  # an unpinned LISTEN_ADDRESS would fall back to 0.0.0.0 and take an
-  # IPv6-only node offline. Keep the address the live config listens on
-  # (install / the health check chose it from the detected address family).
-  local live_listen=""
-  if [ -r "${XRAY_CONFIG}" ] && command -v jq >/dev/null 2>&1; then
-    live_listen="$(jq -r --arg t "${XRAY_INBOUND_TAG}" \
-      '.inbounds[]? | select(.tag == $t) | .listen // empty' "${XRAY_CONFIG}" 2>/dev/null || true)"
-  fi
-  if [ -n "${live_listen}" ]; then
-    LISTEN_ADDRESS="${live_listen}"
-  fi
-}
-
-# Rewrite the Xray config with the current user set and restart Xray.
-# Counters are collected first because a restart zeroes them. Everyone
-# connected drops for a moment and reconnects automatically.
-users_apply_xray() {
+_users_restart_xray() {
   _users_collect_stats
-  _users_load_runtime
-  echo "Restarting Xray to apply user changes (connected clients reconnect automatically)..."
-  restart_xray_with_current_reality_target
+  systemctl restart "${XRAY_SERVICE}"
+  sleep 1
+  if ! systemctl is-active --quiet "${XRAY_SERVICE}"; then
+    echo "Error: Xray failed to start." >&2
+    journalctl -u "${XRAY_SERVICE}" -n 40 --no-pager >&2 || true
+    exit 1
+  fi
 }
 
-# users_apply_live add|remove|rotate NAME...
-# Rewrite the Xray config file (so the change survives restarts), then add or
-# remove the users on the running Xray through its HandlerService API. Other
-# users' connections are untouched. A removed user cannot open new
-# connections; connections they already have stay up until they close.
-# Falls back to a restart when the API is unavailable or refuses.
-users_apply_live() {
-  local action="$1" out
-  shift
-  _users_load_runtime
+# Render the Xray config from the store and apply the difference to the
+# running Xray: users added, removed or re-keyed go through the API, so
+# nobody else is disconnected (a removed user's open connections end on
+# their own). A restart is used when it must end open connections (quota
+# reached, --disconnect), when something other than the user list changed,
+# or when the API is unavailable.
+_users_reconcile_xray() {
+  local force_restart="$1" new out old_clients new_clients line email name reason=""
+  local -a removed=() added=()
   validate_reality_inputs
-  "${XRAY_CONFIG_WRITER:-write_xray_config}"
-  if ! out="$("${XRAY_BIN}" run -test -config "${XRAY_CONFIG}" 2>&1)"; then
+  new="$(mktemp)"
+  "${XRAY_CONFIG_RENDERER:-render_exit_xray_config}" "${new}"
+  if ! out="$("${XRAY_BIN}" run -test -config "${new}" 2>&1)"; then
     printf '%s\n' "${out}" >&2
-    echo "Error: the generated Xray config failed validation." >&2
+    rm -f "${new}"
+    echo "Error: the generated Xray config failed validation; nothing was changed." >&2
     exit 1
   fi
 
-  if _users_api "${action}" "$@"; then
+  if [ ! -f "${XRAY_CONFIG}" ] || ! systemctl is-active --quiet "${XRAY_SERVICE}"; then
+    _users_install_config "${new}"
+    rm -f "${new}"
+    echo "Starting Xray with the updated user list..."
+    _users_restart_xray
+    return 0
+  fi
+  if cmp -s "${new}" "${XRAY_CONFIG}" && [ "${force_restart}" != true ]; then
+    rm -f "${new}"
+    return 0
+  fi
+
+  old_clients="$(_users_config_clients "${XRAY_CONFIG}")"
+  new_clients="$(_users_config_clients "${new}")"
+  while IFS= read -r line; do
+    [ -n "${line}" ] || continue
+    printf '%s\n' "${new_clients}" | grep -qxF "${line}" || removed+=("${line%%$'\t'*}")
+  done <<< "${old_clients}"
+  while IFS= read -r line; do
+    [ -n "${line}" ] || continue
+    printf '%s\n' "${old_clients}" | grep -qxF "${line}" || added+=("${line%%$'\t'*}")
+  done <<< "${new_clients}"
+
+  if [ "${force_restart}" = true ]; then
+    reason="requested (--disconnect)"
+  elif [ "$(_users_config_rest "${new}")" != "$(_users_config_rest "${XRAY_CONFIG}")" ]; then
+    reason="node settings changed"
+  else
+    for email in "${removed[@]}"; do
+      name="${email%@raylink}"
+      if users_get "${name}" && [ "${U_STATUS}" = over_quota ]; then
+        reason="quota reached: ${name}"
+        break
+      fi
+    done
+  fi
+
+  _users_install_config "${new}"
+  rm -f "${new}"
+
+  if [ -n "${reason}" ]; then
+    echo "Restarting Xray (${reason}); connected clients reconnect automatically..."
+    _users_restart_xray
+    return 0
+  fi
+  # Same users, only their order changed (e.g. a new primary user).
+  if [ "${#removed[@]}" -eq 0 ] && [ "${#added[@]}" -eq 0 ]; then
+    return 0
+  fi
+  if { [ "${#removed[@]}" -eq 0 ] || _users_api remove "${removed[@]%@raylink}"; } \
+     && { [ "${#added[@]}" -eq 0 ] || _users_api add "${added[@]%@raylink}"; }; then
     echo "Applied to the running Xray without a restart."
     return 0
   fi
   echo "Could not apply the change through the Xray API; restarting Xray instead."
-  _users_collect_stats
-  restart_xray_with_current_reality_target
+  _users_restart_xray
 }
 
 # Add / remove users on the running Xray. Returns non-zero on any failure.
@@ -396,7 +533,6 @@ _users_api() {
   local action="$1" name tmp out rc=0
   shift
   is_true "${ENABLE_TRAFFIC_STATS:-true}" || return 1
-  systemctl is-active --quiet "${XRAY_SERVICE}" || return 1
   case "${action}" in
     add)
       for name in "$@"; do
@@ -418,10 +554,6 @@ _users_api() {
       out="$("${XRAY_BIN}" api rmu --server="${XRAY_API_LISTEN}" -tag="${XRAY_INBOUND_TAG}" "${emails[@]}" 2>&1)" || return 1
       if printf '%s' "${out}" | grep -qiE 'error|fail'; then return 1; fi
       ;;
-    rotate)
-      # Same email, new UUID: drop the old identity, add the new one.
-      _users_api remove "$@" && _users_api add "$@" || return 1
-      ;;
     *) return 1 ;;
   esac
 }
@@ -436,16 +568,16 @@ Usage: sudo raylink user <command> [args]
   show NAME                  A user's subscription / VLESS links and traffic
   add NAME [--quota SIZE]    Add a user with their own UUID and link
   del NAME                   Delete a user (their link stops working)
-  primary NAME               Make NAME the primary user (the node's main link)
   rotate NAME [--disconnect] New UUID and link for NAME; the old ones stop working
+  primary NAME               Make NAME the primary user (whose links the node shows)
   quota NAME SIZE|0          Set a traffic quota (e.g. 100G, 1.5T; 0 = unlimited)
-  reset NAME|--all           Zero traffic counters (re-enables quota-disabled users)
+  reset NAME|--all           Zero traffic counters
   disable NAME / enable NAME Turn a user off / back on
   reset-day DAY|0            Reset all counters monthly on DAY (1-28); 0 = never
   sync                       Collect traffic and apply quotas (run by a timer)
 
 SIZE uses binary units: K, M, G, T (e.g. 500M, 100G). The primary user has
-no quota and cannot be disabled; make another user primary first.
+no quota and cannot be disabled or deleted; make another user primary first.
 USAGE
 }
 
@@ -457,52 +589,55 @@ _users_require() {
 }
 
 _users_not_primary() {
-  if [ "${U_ROLE}" = primary ]; then
+  if [ "${U_PRIMARY}" = 1 ]; then
     echo "Error: ${U_NAME} is the primary user; $1. Make another user primary first." >&2
     exit 1
   fi
 }
 
+_users_status_text() {
+  case "$1" in
+    active) echo "active" ;;
+    disabled) echo "disabled" ;;
+    over_quota) echo "over quota" ;;
+    *) echo "$1" ;;
+  esac
+}
+
 users_print_links() {
   _users_require "$1"
-  local sub_uni primary_token primary_uuid vless
-  if [ -f "${SUB_ENV_FILE}" ] && is_true "${ENABLE_SUBSCRIPTION:-false}"; then
-    sub_uni="$(load_kv_file_var "${SUB_ENV_FILE}" SUBSCRIPTION_URL_UNIVERSAL)"
-    primary_token="$(load_kv_file_var "${SUB_ENV_FILE}" SUB_TOKEN)"
-    if [ -n "${sub_uni}" ] && [ -n "${primary_token}" ] && [ "${U_TOKEN}" != "-" ]; then
-      echo "Universal Subscription URL:"
-      echo "    ${sub_uni//${primary_token}/${U_TOKEN}}"
-      echo "Clash Subscription URL:"
-      echo "    ${sub_uni//${primary_token}/${U_TOKEN}}/clash.yaml"
-    fi
+  if is_true "${ENABLE_SUBSCRIPTION:-false}" && [ -n "${PUBLIC_URL_HOST:-}" ]; then
+    local base="${SUB_SCHEME:-http}://${PUBLIC_URL_HOST}:${SUB_PORT}/sub/${U_TOKEN}"
+    echo "Universal Subscription URL:"
+    echo "    ${base}"
+    echo "Clash Subscription URL:"
+    echo "    ${base}/clash.yaml"
   fi
-  primary_uuid="$(load_kv_file_var "${REALITY_ENV_FILE}" UUID)"
-  if [ -f "${VLESS_FILE}" ] && [ -n "${primary_uuid}" ]; then
-    vless="$(head -n 1 "${VLESS_FILE}")"
-    echo "Direct VLESS Link:"
-    echo "    ${vless//${primary_uuid}/${U_UUID}}"
-  fi
+  echo "Direct VLESS Link:"
+  echo "    $(vless_uri_for "${U_UUID}")"
 }
 
 users_cmd_list() {
   _users_collect_stats
-  printf '%-20s %-8s %-16s %s\n' NAME ROLE STATUS "USED / QUOTA"
-  local name uuid token role enabled quota up down reason status quota_s
-  while IFS=$'\t' read -r name uuid token role enabled quota up down reason; do
-    case "${name}" in '#'*|'') continue ;; esac
-    if [ "${enabled}" = 1 ]; then status=active; else status="disabled(${reason})"; fi
+  printf '%-20s %-8s %-12s %s\n' NAME ROLE STATUS "USED / QUOTA"
+  local name uuid token status quota up down primary quota_s
+  while IFS=$'\t' read -r name uuid token status quota up down primary; do
+    [ -n "${name}" ] || continue
     if [ "${quota}" = 0 ]; then quota_s=unlimited; else quota_s="$(_users_fmt_bytes "${quota}")"; fi
-    printf '%-20s %-8s %-16s %s / %s\n' "${name}" "${role}" "${status}" \
+    printf '%-20s %-8s %-12s %s / %s\n' "${name}" "$( [ "${primary}" = 1 ] && echo primary || echo user)" \
+      "$(_users_status_text "${status}")" \
       "$(_users_fmt_bytes "$(awk -v a="${up}" -v b="${down}" 'BEGIN { printf "%.0f", a + b }')")" "${quota_s}"
-  done < "${USERS_DB}"
+  done <<< "$(users_table)"
 }
 
 users_cmd_show() {
   [ -n "${1:-}" ] || { users_usage >&2; exit 1; }
   _users_collect_stats
   _users_require "$1"
-  echo "User:      ${U_NAME} (${U_ROLE})"
-  if [ "${U_ENABLED}" = 1 ]; then echo "Status:    active"; else echo "Status:    disabled (${U_REASON})"; fi
+  _users_load_runtime
+  _users_require "$1"
+  echo "User:      ${U_NAME}$( [ "${U_PRIMARY}" = 1 ] && echo ' (primary)')"
+  echo "Status:    $(_users_status_text "${U_STATUS}")"
   echo "Upload:    $(_users_fmt_bytes "${U_UP}")"
   echo "Download:  $(_users_fmt_bytes "${U_DOWN}")"
   if [ "${U_QUOTA}" = 0 ]; then echo "Quota:     unlimited"; else echo "Quota:     $(_users_fmt_bytes "${U_QUOTA}")"; fi
@@ -530,12 +665,13 @@ users_cmd_add() {
     echo "Error: user ${name} already exists." >&2
     exit 1
   fi
-
   _users_new_credentials "${name}"
-  printf '%s\t%s\t%s\tuser\t1\t%s\t0\t0\t-\n' "${name}" "${NEW_UUID}" "${NEW_TOKEN}" "${quota}" >> "${USERS_DB}"
+  _users_update '.users[$n] = { uuid: $u, token: $t, enabled: true, quota: $q, created: $now }' \
+    --arg n "${name}" --arg u "${NEW_UUID}" --arg t "${NEW_TOKEN}" \
+    --argjson q "${quota}" --argjson now "$(date +%s)"
+  _usage_update '.[$n] = { up: 0, down: 0 }' --arg n "${name}"
 
-  users_apply_live add "${name}"
-  _users_refresh_subscriptions
+  users_reconcile
   echo ""
   echo "Added user ${name}$( [ "${quota}" != 0 ] && printf ' (quota %s)' "$(_users_fmt_bytes "${quota}")")."
   users_print_links "${name}"
@@ -544,66 +680,34 @@ users_cmd_add() {
 users_cmd_del() {
   [ -n "${1:-}" ] || { users_usage >&2; exit 1; }
   _users_require "$1"
-  _users_not_primary "the primary user cannot be deleted"
-  local was_enabled="${U_ENABLED}" token="${U_TOKEN}"
-  _users_rewrite '$1 != n { print }' -v n="$1"
-  if validate_subscription_token "${token}"; then
-    rm -rf "${SUB_ROOT:?}/sub/${token}"
-  fi
-  if [ "${was_enabled}" = 1 ]; then
-    users_apply_live remove "$1"
-  fi
-  _users_refresh_subscriptions
+  _users_not_primary "it cannot be deleted"
+  _users_update 'del(.users[$n])' --arg n "$1"
+  _usage_update 'del(.[$n])' --arg n "$1"
+  users_reconcile
   echo "Deleted user $1."
 }
 
 users_cmd_primary() {
   [ -n "${1:-}" ] || { users_usage >&2; exit 1; }
   _users_require "$1"
-  if [ "${U_ROLE}" = primary ]; then
+  if [ "${U_PRIMARY}" = 1 ]; then
     echo "${U_NAME} is already the primary user."
     return 0
   fi
-  if [ "${U_TOKEN}" = "-" ]; then
-    echo "Error: ${U_NAME} has no subscription token." >&2
-    exit 1
-  fi
-  local new="${U_NAME}" new_uuid="${U_UUID}" new_token="${U_TOKEN}" was_enabled="${U_ENABLED}" old
+  local old
   old="$(users_primary_name)"
-
-  _users_collect_stats
   # The primary user is never limited.
-  _users_rewrite '
-    $1 == o { $4 = "user" }
-    $1 == n { $4 = "primary"; $5 = 1; $6 = 0; $9 = "-" }
-    { print }' -v o="${old}" -v n="${new}"
-  set_kv_file_var "${REALITY_ENV_FILE}" UUID "${new_uuid}"
-  if [ -f "${SUB_ENV_FILE}" ]; then
-    set_kv_file_var "${SUB_ENV_FILE}" SUB_TOKEN "${new_token}"
-  fi
-
-  # Swapping roles keeps the same set of users in Xray (emails do not depend
-  # on the role), so only a previously disabled new primary must be added.
-  # Then rebuild every output from the saved files, as the health check does.
-  UUID=""
-  SUB_TOKEN=""
-  if [ "${was_enabled}" = 1 ]; then
-    users_apply_live add
-  else
-    users_apply_live add "${new}"
-  fi
-  RAYLINK_MODE="health"
-  "${HEALTHCHECK_RUNNER:-run_healthcheck_mode}"
+  _users_update '.primary = $n | .users[$n].enabled = true | .users[$n].quota = 0' --arg n "$1"
+  users_reconcile
   echo ""
-  echo "Primary user is now ${new} (${old} is a regular user and keeps its own link)."
-  users_print_links "${new}"
+  echo "Primary user is now $1 (${old} is a regular user and keeps its own link)."
+  users_print_links "$1"
 }
 
-# rotate NAME [--disconnect]: new UUID and subscription token for one user
-# (the primary user included), e.g. after their link leaked. The old link
-# and UUID stop working; traffic history, quota and everyone else are kept.
-# The REALITY keys are shared and are not a credential on their own, so
-# they stay unchanged.
+# New UUID and subscription token for one user (the primary user included),
+# e.g. after their link leaked. The old link and UUID stop working; traffic
+# history, quota and everyone else are kept. The REALITY keys are shared and
+# not a credential on their own, so they stay unchanged.
 users_cmd_rotate() {
   local name="${1:-}" disconnect=false
   [ -n "${name}" ] || { users_usage >&2; exit 1; }
@@ -615,47 +719,20 @@ users_cmd_rotate() {
     esac
   done
   _users_require "${name}"
-  local role="${U_ROLE}" enabled="${U_ENABLED}" old_token="${U_TOKEN}" new_token
+  local active=false
+  [ "${U_STATUS}" = active ] && active=true
   _users_new_credentials "${name}"
-  new_token="-"
-  validate_subscription_token "${old_token}" && new_token="${NEW_TOKEN}"
+  _users_update '.users[$n].uuid = $u | .users[$n].token = $t' \
+    --arg n "${name}" --arg u "${NEW_UUID}" --arg t "${NEW_TOKEN}"
 
-  _users_collect_stats
-  _users_rewrite '$1 == n { $2 = u; $3 = t } { print }' -v n="${name}" -v u="${NEW_UUID}" -v t="${new_token}"
-  if validate_subscription_token "${old_token}"; then
-    rm -rf "${SUB_ROOT:?}/sub/${old_token}"
-  fi
-  if [ "${role}" = primary ]; then
-    # The primary user's identity lives in reality.env / subscription.env.
-    set_kv_file_var "${REALITY_ENV_FILE}" UUID "${NEW_UUID}"
-    if [ "${new_token}" != "-" ] && [ -f "${SUB_ENV_FILE}" ]; then
-      set_kv_file_var "${SUB_ENV_FILE}" SUB_TOKEN "${new_token}"
-    fi
-    UUID=""
-    SUB_TOKEN=""
-  fi
-
-  if [ "${enabled}" = 1 ]; then
-    if [ "${disconnect}" = true ]; then
-      # A restart also ends connections opened with the old UUID.
-      users_apply_xray
-    else
-      users_apply_live rotate "${name}"
-    fi
-  fi
-
-  if [ "${role}" = primary ]; then
-    # New primary UUID: regenerate every output (and the extra users' files
-    # derived from it), as the health check does.
-    RAYLINK_MODE="health"
-    "${HEALTHCHECK_RUNNER:-run_healthcheck_mode}"
+  if [ "${disconnect}" = true ]; then
+    users_reconcile --restart
   else
-    _users_refresh_subscriptions
+    users_reconcile
   fi
-
   echo ""
   echo "Rotated ${name}: the old link and UUID no longer work."
-  if [ "${enabled}" = 1 ] && [ "${disconnect}" != true ]; then
+  if [ "${active}" = true ] && [ "${disconnect}" != true ]; then
     echo "Connections already open with the old UUID stay up until they close;"
     echo "add --disconnect to end them now (restarts Xray; everyone reconnects automatically)."
   fi
@@ -669,10 +746,8 @@ users_cmd_quota() {
   local bytes
   bytes="$(_users_parse_size "$2")" || { echo "Error: invalid size: $2" >&2; exit 1; }
   _users_collect_stats
-  users_set "$1" quota "${bytes}"
-  _users_reconcile || true
-  _users_apply_reconcile
-  _users_refresh_subscriptions
+  _users_update '.users[$n].quota = $q' --arg n "$1" --argjson q "${bytes}"
+  users_reconcile
   if [ "${bytes}" = 0 ]; then echo "Quota for $1: unlimited."; else echo "Quota for $1: $(_users_fmt_bytes "${bytes}")."; fi
 }
 
@@ -680,46 +755,41 @@ users_cmd_reset() {
   [ -n "${1:-}" ] || { users_usage >&2; exit 1; }
   _users_collect_stats
   if [ "$1" = --all ]; then
-    _users_rewrite '{ $7 = 0; $8 = 0; print }'
+    _usage_update 'map_values({ up: 0, down: 0 })'
   else
     _users_require "$1"
-    _users_rewrite '$1 == n { $7 = 0; $8 = 0 } { print }' -v n="$1"
+    _usage_update '.[$n] = { up: 0, down: 0 }' --arg n "$1"
   fi
-  _users_reconcile || true
-  _users_apply_reconcile
-  _users_refresh_subscriptions
+  users_reconcile
   echo "Traffic counters reset: $1"
 }
 
 users_cmd_enable() {
   [ -n "${1:-}" ] || { users_usage >&2; exit 1; }
   _users_require "$1"
-  if [ "${U_ENABLED}" = 1 ]; then
+  if [ "$(users_field "$1" enabled)" = true ]; then
     echo "${U_NAME} is already enabled."
     return 0
   fi
-  if [ "${U_QUOTA}" != 0 ] && [ "$(awk -v a="${U_UP}" -v b="${U_DOWN}" -v q="${U_QUOTA}" 'BEGIN { print (a + b >= q) ? 1 : 0 }')" = 1 ]; then
-    echo "Error: ${U_NAME} is over quota. Raise it (raylink user quota) or reset the counters (raylink user reset)." >&2
-    exit 1
-  fi
-  _users_rewrite '$1 == n { $5 = 1; $9 = "-" } { print }' -v n="$1"
-  users_apply_live add "$1"
-  _users_refresh_subscriptions
+  _users_update '.users[$n].enabled = true' --arg n "$1"
+  users_reconcile
   echo "Enabled user $1."
+  if users_get "$1" && [ "${U_STATUS}" = over_quota ]; then
+    echo "Note: $1 is over quota, so they still cannot connect. Raise the quota"
+    echo "(raylink user quota) or reset the counters (raylink user reset)."
+  fi
 }
 
 users_cmd_disable() {
   [ -n "${1:-}" ] || { users_usage >&2; exit 1; }
   _users_require "$1"
   _users_not_primary "it cannot be disabled"
-  if [ "${U_ENABLED}" = 0 ]; then
-    users_set "$1" reason manual
+  if [ "$(users_field "$1" enabled)" = false ]; then
     echo "${U_NAME} is already disabled."
     return 0
   fi
-  _users_rewrite '$1 == n { $5 = 0; $9 = "manual" } { print }' -v n="$1"
-  users_apply_live remove "$1"
-  _users_refresh_subscriptions
+  _users_update '.users[$n].enabled = false' --arg n "$1"
+  users_reconcile
   echo "Disabled user $1."
 }
 
@@ -730,14 +800,14 @@ users_cmd_reset_day() {
     exit 1
   fi
   day=$((10#${day}))
-  _users_env_set TRAFFIC_RESET_DAY "${day}"
+  _users_update '.reset_day = $d' --argjson d "${day}"
   if [ "${day}" = 0 ]; then
     echo "Monthly traffic reset turned off."
     return 0
   fi
   # Start counting from the next reset day rather than wiping counters now.
   if [ "$(date +%-d)" -ge "${day}" ]; then
-    _users_env_set LAST_RESET_PERIOD "$(date +%Y-%m)"
+    _users_update '.last_reset = $p' --arg p "$(date +%Y-%m)"
   fi
   echo "Traffic counters will reset on day ${day} of every month."
 }
@@ -745,9 +815,7 @@ users_cmd_reset_day() {
 # Timer entry point.
 users_cmd_sync() {
   _users_collect_stats
-  _users_reconcile || true
-  _users_apply_reconcile
-  _users_refresh_subscriptions
+  users_reconcile
 }
 
 run_user_command() {
@@ -766,10 +834,16 @@ run_user_command() {
     echo "  sudo raylink ${RAYLINK_COMMAND:-exit}   (with the same environment variables as before)" >&2
     exit 1
   fi
-  UUID="$(load_kv_file_var "${REALITY_ENV_FILE}" UUID)"
-  SUB_TOKEN="$(load_kv_file_var "${SUB_ENV_FILE}" SUB_TOKEN 2>/dev/null || true)"
+  command -v jq >/dev/null 2>&1 || { echo "Error: jq is required (apt-get install -y jq)." >&2; exit 1; }
   users_lock
-  users_init_store
+  # Nodes set up before runtime.env existed: record the detected state once.
+  if [ ! -f "${RUNTIME_ENV_FILE}" ]; then
+    echo "First run after an update: refreshing node state (health check)..."
+    RAYLINK_MODE="health"
+    "${HEALTHCHECK_RUNNER:-run_healthcheck_mode}"
+    RAYLINK_MODE="user"
+  fi
+  users_ensure_store
 
   local cmd="${1:-list}"
   shift || true
@@ -815,5 +889,5 @@ install_traffic_timer() {
     > "/etc/systemd/system/${TRAFFIC_TIMER_NAME}"
   systemctl daemon-reload
   systemctl enable --now "${TRAFFIC_TIMER_NAME}" >/dev/null 2>&1 || true
-  echo "Traffic accounting timer enabled: ${TRAFFIC_TIMER_NAME} (every 5 min)"
+  echo "Traffic accounting timer enabled: ${TRAFFIC_TIMER_NAME} (every 5 minutes)"
 }

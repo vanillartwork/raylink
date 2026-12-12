@@ -309,18 +309,25 @@ build_stats_block() {
   fi
 }
 
-# The inbound "clients" array: the primary user (UUID) first, then every
-# enabled extra user from the user store. Emails ("<name>@raylink") label
-# each user in Xray's traffic stats.
+# The inbound "clients" array: every active user from the user store, the
+# primary user first. Emails ("<name>@raylink") label each user in Xray's
+# traffic stats and identify them for live add / remove through the API.
+# Without a store (only before the first install step), the single client
+# is UUID.
 build_clients_json() {
-  local primary_name entries name uuid
-  primary_name="$(users_primary_name 2>/dev/null || true)"
-  primary_name="${primary_name:-main}"
-  entries="$(_client_json "${UUID}" "${primary_name}")"
-  while IFS=$'\t' read -r name uuid; do
-    [ -n "${name}" ] && [ -n "${uuid}" ] || continue
-    entries+=$',\n'"$(_client_json "${uuid}" "${name}")"
-  done < <(users_enabled_extra 2>/dev/null || true)
+  local entries="" name uuid status rows=""
+  if declare -F users_table >/dev/null && [ -s "${USERS_FILE:-}" ]; then
+    rows="$(users_table)"
+  fi
+  if [ -z "${rows}" ]; then
+    XRAY_CLIENTS_JSON="$(_client_json "${UUID}" "${PRIMARY_USER_NAME:-main}")"
+    return 0
+  fi
+  while IFS=$'\t' read -r name uuid _ status _; do
+    [ "${status}" = active ] || continue
+    [ -z "${entries}" ] || entries+=$',\n'
+    entries+="$(_client_json "${uuid}" "${name}")"
+  done <<< "${rows}"
   XRAY_CLIENTS_JSON="${entries}"
 }
 

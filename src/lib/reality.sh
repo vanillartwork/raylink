@@ -93,9 +93,9 @@ warn_if_unexpected_x25519_key() {
   fi
 }
 
+# Node-level REALITY settings only; user UUIDs live in the user store.
 save_reality_env() {
   write_kv_env_file "${REALITY_ENV_FILE}" \
-    UUID "${UUID}" \
     PRIVATE_KEY "${PRIVATE_KEY}" \
     PUBLIC_KEY "${PUBLIC_KEY}" \
     SHORT_ID "${SHORT_ID}" \
@@ -108,8 +108,10 @@ save_reality_env() {
 load_or_generate_reality_credentials() {
   local input_uuid input_private_key input_public_key input_short_id
   local input_reality_dest input_reality_server_name input_client_fingerprint input_flow
+  local input_sub_token legacy_uuid=""
 
   input_uuid="${UUID:-}"
+  input_sub_token="${SUB_TOKEN:-}"
   input_private_key="${PRIVATE_KEY:-}"
   input_public_key="${PUBLIC_KEY:-}"
   input_short_id="${SHORT_ID:-}"
@@ -118,13 +120,18 @@ load_or_generate_reality_credentials() {
   input_client_fingerprint="${CLIENT_FINGERPRINT:-}"
   input_flow="${FLOW:-}"
 
+  # Nodes from before the user store kept the (primary) UUID in reality.env;
+  # carry it over even when the REALITY keys are being reset.
+  if [ -f "${REALITY_ENV_FILE}" ]; then
+    legacy_uuid="$(load_kv_file_var "${REALITY_ENV_FILE}" UUID)"
+  fi
+
   if is_true "${RESET_REALITY_CREDENTIALS}"; then
     rm -f "${REALITY_ENV_FILE}"
   fi
 
   # Never source REALITY_ENV_FILE; read it as plain key=value text.
   if [ -f "${REALITY_ENV_FILE}" ]; then
-    UUID="${UUID:-$(load_kv_file_var "${REALITY_ENV_FILE}" UUID)}"
     PRIVATE_KEY="${PRIVATE_KEY:-$(load_kv_file_var "${REALITY_ENV_FILE}" PRIVATE_KEY)}"
     PUBLIC_KEY="${PUBLIC_KEY:-$(load_kv_file_var "${REALITY_ENV_FILE}" PUBLIC_KEY)}"
     SHORT_ID="${SHORT_ID:-$(load_kv_file_var "${REALITY_ENV_FILE}" SHORT_ID)}"
@@ -135,7 +142,6 @@ load_or_generate_reality_credentials() {
   fi
 
   # Environment variables from this run take priority over saved values.
-  [ -n "${input_uuid}" ] && UUID="${input_uuid}"
   [ -n "${input_private_key}" ] && PRIVATE_KEY="${input_private_key}"
   [ -n "${input_public_key}" ] && PUBLIC_KEY="${input_public_key}"
   [ -n "${input_short_id}" ] && SHORT_ID="${input_short_id}"
@@ -154,9 +160,13 @@ load_or_generate_reality_credentials() {
     echo "Using client fingerprint: ${CLIENT_FINGERPRINT}"
   fi
 
-  if [ -z "${UUID}" ]; then
-    UUID="$(${XRAY_BIN} uuid | tr -d ' \r\n\t')"
-  fi
+  # Users: create the store on first run (the first user takes the node's
+  # existing UUID / token), then apply UUID= / SUB_TOKEN= / RESET_SUB_TOKEN=
+  # to the primary user. UUID below is the primary user's: it is used by the
+  # self-test and the node-level client files.
+  users_ensure_store "${input_uuid:-${legacy_uuid}}"
+  users_apply_install_inputs "${input_uuid}" "${input_sub_token}"
+  UUID="$(users_field "$(users_primary_name)" uuid)"
 
   if [ -z "${PRIVATE_KEY}" ] || [ -z "${PUBLIC_KEY}" ]; then
     local keypair
@@ -404,7 +414,10 @@ load_existing_reality_credentials_for_healthcheck() {
     exit 1
   fi
 
-  UUID="${UUID:-$(load_kv_file_var "${REALITY_ENV_FILE}" UUID)}"
+  # The primary user's UUID (self-test, node-level client files). The store
+  # is created here for nodes from before it existed.
+  users_ensure_store
+  UUID="${UUID:-$(users_field "$(users_primary_name)" uuid)}"
   PRIVATE_KEY="${PRIVATE_KEY:-$(load_kv_file_var "${REALITY_ENV_FILE}" PRIVATE_KEY)}"
   PUBLIC_KEY="${PUBLIC_KEY:-$(load_kv_file_var "${REALITY_ENV_FILE}" PUBLIC_KEY)}"
   SHORT_ID="${SHORT_ID:-$(load_kv_file_var "${REALITY_ENV_FILE}" SHORT_ID)}"

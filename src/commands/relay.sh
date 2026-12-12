@@ -69,6 +69,9 @@ write_relay_healthcheck_env_file() {
     ENABLE_TRAFFIC_STATS "${ENABLE_TRAFFIC_STATS}"
     XRAY_API_LISTEN "${XRAY_API_LISTEN}"
     PRIMARY_USER_NAME "${PRIMARY_USER_NAME}"
+    USERS_FILE "${USERS_FILE}"
+    USAGE_FILE "${USAGE_FILE}"
+    RUNTIME_ENV_FILE "${RUNTIME_ENV_FILE}"
     USERS_DB "${USERS_DB}"
     USERS_ENV_FILE "${USERS_ENV_FILE}"
     SUB_USERINFO_FILE "${SUB_USERINFO_FILE}"
@@ -78,6 +81,11 @@ write_relay_healthcheck_env_file() {
   [ -n "${LISTEN_ADDRESS_WAS_SET:-}" ] && kv+=( LISTEN_ADDRESS "${LISTEN_ADDRESS}" )
   [ -n "${PUBLIC_IP_WAS_SET:-}" ] && kv+=( PUBLIC_IP "${PUBLIC_IP}" )
   write_kv_env_file "${HEALTHCHECK_ENV_FILE}" "${kv[@]}"
+}
+
+write_relay_info_file() {
+  write_info_file
+  append_upstream_info
 }
 
 append_upstream_info() {
@@ -225,7 +233,6 @@ run_relay_full_install() {
 
   echo "[12/13] Generating relay client config and subscription..."
   sync_client_outputs
-  append_upstream_info
 
   echo "[13/13] Configuring periodic relay health check..."
   install_healthcheck_timer
@@ -321,8 +328,12 @@ relay_main() {
   XRAY_CONFIG_WRITER="write_relay_xray_config"
   XRAY_CONFIG_RENDERER="render_relay_xray_config"
   HEALTHCHECK_ENV_WRITER="write_relay_healthcheck_env_file"
-  # Used by `raylink user primary` to regenerate every output.
+  # Refreshes node state once for `raylink user` on nodes set up before
+  # runtime.env existed.
   HEALTHCHECK_RUNNER="run_relay_healthcheck_mode"
+  # The relay's info file also lists the upstream exit (install, health
+  # check and `raylink user` all regenerate it).
+  INFO_WRITER="write_relay_info_file"
 
   RAYLINK_MODE="${mode}"
 

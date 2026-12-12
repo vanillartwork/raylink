@@ -174,7 +174,8 @@ exit_main() {
 
   # Config-render hook (used by the doctor drift check).
   XRAY_CONFIG_RENDERER="render_exit_xray_config"
-  # Used by `raylink user primary` to regenerate every output.
+  # Refreshes node state once for `raylink user` on nodes set up before
+  # runtime.env existed.
   HEALTHCHECK_RUNNER="run_healthcheck_mode"
 
   RAYLINK_MODE="${mode}"

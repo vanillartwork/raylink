@@ -1,13 +1,17 @@
 # Users and traffic quotas
 
-A node always has one **primary user**: its original UUID and subscription
-token. Installing, re-running and the health check work on the primary user
-exactly as before, and the links the installer prints are the primary user's.
+Everyone who can connect to a node is a **user** with their own UUID,
+subscription link, traffic counter and optional quota. Installing creates the
+first user, `main`, and prints its links, so a node you never share behaves
+exactly like a single-user node. A node installed before users existed keeps
+its UUID and link: they become `main`.
 
-You can add **extra users** when sharing the node. Each one gets their own
-UUID, their own subscription link, a traffic counter and an optional quota.
-That lets you cut off one person without touching anyone else. All management
-happens on the server over SSH:
+One user is the **primary user** (`main` by default). That only decides whose
+links the installer, `server-info.txt` and `raylink info` show; it is the
+owner, so it has no quota and cannot be disabled or deleted.
+
+When sharing the node, add a user per person, so you can cut off one person
+without touching anyone else. All management happens on the server over SSH:
 
 ```bash
 sudo raylink user list                    # everyone, status, used / quota
@@ -28,38 +32,44 @@ relay on one host, choose with `RAYLINK_ROLE=relay`.
 
 ## How it works
 
-- **Links.** Each extra user's subscription is served under their own token,
+- **Links.** Each user's subscription is served under their own token,
   e.g. `https://IP:8080/sub/<their token>`, with the same auto-negotiation
-  (Clash YAML or VLESS list) as the primary link. Their files are rebuilt
-  from the primary user's on every install and health check, so IP or
-  Reality changes reach everyone automatically.
+  (Clash YAML or VLESS list). Every user's files are rendered the same way
+  from the node settings plus their UUID, on every install, health check and
+  user change, so IP or Reality changes reach everyone automatically. Files
+  of deleted or rotated tokens are removed.
 - **Traffic.** Xray counts each user's traffic. A timer
   (`raylink-exit-traffic.timer`, every 5 minutes) adds the counts to the user
-  store. Subscription responses carry a `subscription-userinfo` header, so
-  clients such as Clash Verge, FlClash and Hiddify show used / total traffic.
+  usage file. Subscription responses carry a `subscription-userinfo` header,
+  so clients such as Clash Verge, FlClash and Hiddify show used traffic (and
+  the total, for users with a quota).
   Xray zeroes its counters when it restarts, so up to 5 minutes of traffic
   can go uncounted at that moment.
-- **Quotas.** When a user reaches their quota they are disabled
-  (`disabled(quota)`) and Xray is restarted, which also ends the connections
-  they already have open, so the cutoff is immediate. Everyone else
-  reconnects on their own within a moment. Raising the quota, resetting the
-  counters, or the monthly reset day re-enables them without a restart. Users
-  you disable by hand stay disabled until `raylink user enable`.
-- **Applying changes.** Adding, deleting, enabling or disabling a user (and
-  switching the primary user) updates the Xray config file and applies the
-  change to the running Xray through its API (`xray api adu` / `rmu`), so
-  **nobody else is disconnected**. A deleted or disabled user cannot open new
-  connections; connections they already have stay up until they close. If
-  the API is unavailable (e.g. `ENABLE_TRAFFIC_STATS=false`) or refuses, RayLink
-  falls back to restarting Xray.
-- **Primary user.** The primary user is the owner: it has no quota and cannot
-  be disabled or deleted. `raylink user primary NAME` swaps roles. NAME's
-  UUID and token become the node's main identity (installer output,
-  `server-info.txt`, `raylink info`). The previous primary becomes a regular
-  user and keeps working with its own link.
-- **Resets.** `RESET_REALITY_CREDENTIALS=true` / `RESET_SUB_TOKEN=true` on a
-  re-install change only the primary user's UUID / token; extra users keep
-  theirs.
+- **Status.** A user is `active`, `disabled` (turned off by hand) or
+  `over quota`. The status is worked out from the quota and the counters, not
+  stored, so raising the quota, resetting the counters or the monthly reset
+  day makes a user active again with nothing else to undo. Users you disable
+  by hand stay disabled until `raylink user enable`.
+- **Applying changes.** Every command only changes the user store, then one
+  reconcile step brings everything in line: it compares the Xray config it
+  would generate with the running one and applies the difference through
+  Xray's API (`xray api adu` / `rmu`), so **nobody else is disconnected**; it
+  renders every user's subscription files, removes stale ones and updates the
+  nginx traffic map. A removed or disabled user cannot open new connections;
+  connections they already have stay up until they close.
+- **When Xray restarts.** When a user reaches their quota (the restart also
+  ends connections they already have open, so the cutoff is immediate), with
+  `rotate --disconnect`, when something other than the user list changed, or
+  when the API is unavailable (e.g. `ENABLE_TRAFFIC_STATS=false`) or refuses.
+  Everyone else reconnects on their own within a moment.
+- **Primary user.** `raylink user primary NAME` makes NAME's links the ones
+  the installer output, `server-info.txt` and `raylink info` show, and lifts
+  any quota on NAME. Nobody's link changes: the previous primary becomes a
+  regular user and keeps working.
+- **Re-install inputs.** `UUID=...`, `SUB_TOKEN=...` and `RESET_SUB_TOKEN=true`
+  apply to the primary user. `RESET_REALITY_CREDENTIALS=true` regenerates the
+  node's REALITY keys, which changes every user's link (the keys are part of
+  it); UUIDs and tokens are kept. To change one person's UUID, use `rotate`.
 
 ## If a link leaks
 
@@ -83,8 +93,8 @@ nobody else is affected. Send the user the new link it prints.
   nobody is disconnected, but connections already opened with the old UUID
   stay up until they close on their own. `--disconnect` restarts Xray so
   those end immediately (everyone else reconnects within a moment).
-- Rotating the primary user also updates `server-info.txt`, `raylink info`
-  and the extra users' files, which are derived from the primary's.
+- Rotating the primary user also updates `server-info.txt` and
+  `raylink info`.
 - The REALITY public key and short ID in the link are shared by all users
   and are not a credential on their own, so they are left unchanged. Only
   `RESET_REALITY_CREDENTIALS=true` (which invalidates every user's link)
@@ -100,6 +110,12 @@ that their link has spread. A quota caps the damage until you rotate.
 | `ENABLE_TRAFFIC_STATS` | `true` | Per-user traffic counting (Xray stats API) and the traffic timer; quotas need it |
 | `XRAY_API_LISTEN` | `127.0.0.1:10085` (relay `10086`) | Xray stats API address, localhost only |
 | `PRIMARY_USER_NAME` | `main` | Name given to the primary user when the user store is first created |
-| `USERS_DB` | `${INSTALL_DIR}/users.db` | User store (tab-separated, root-only) |
+| `USERS_FILE` | `${INSTALL_DIR}/users.json` | Users: UUID, token, enabled, quota; primary user; monthly reset day (root-only) |
+| `USAGE_FILE` | `${INSTALL_DIR}/usage.json` | Traffic counters, updated by the traffic timer (root-only) |
+| `RUNTIME_ENV_FILE` | `${INSTALL_DIR}/runtime.env` | Public host, listen address and DNS profile from the last install / health check, used to render links without re-detecting |
+
+Back up `users.json` together with `reality.env` to keep everyone's links when
+moving the node: restore both into the install directory and run the
+installer once.
 
 Sizes use binary units: `500M`, `100G`, `1.5T`.

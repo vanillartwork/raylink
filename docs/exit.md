@@ -68,13 +68,17 @@ The CLI itself lives under `/usr/local/lib/raylink/` and is linked at
 
 ## Re-running is safe
 
-Re-running reuses saved values from `reality.env` and `subscription.env` (UUID,
-key pair, shortId, Reality target, fingerprint, subscription token):
+Re-running reuses saved values: the node's key pair, shortId, Reality target
+and fingerprint from `reality.env`, the subscription port and HTTPS state from
+`subscription.env`, and every user's UUID and token from `users.json`:
 
 ```bash
-sudo env RESET_REALITY_CREDENTIALS=true raylink exit   # regenerate Reality keys
-sudo env RESET_SUB_TOKEN=true raylink exit             # regenerate sub token only
+sudo env RESET_REALITY_CREDENTIALS=true raylink exit   # regenerate Reality keys (all links change)
+sudo env RESET_SUB_TOKEN=true raylink exit             # new token for the primary user only
 ```
+
+To change one user's UUID and link, use `sudo raylink user rotate NAME`
+(see [users](users.md)).
 
 ## Health check
 
