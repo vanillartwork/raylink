@@ -160,7 +160,7 @@ run_doctor() {
     rows="$(users_table)"
     n_users="$(printf '%s\n' "${rows}" | awk -F'\t' 'NF >= 8' | wc -l | tr -d ' ')"
     n_inactive="$(printf '%s\n' "${rows}" | awk -F'\t' 'NF >= 8 && $4 != "active"' | wc -l | tr -d ' ')"
-    _ok "Users: ${n_users} (${n_inactive} disabled or over quota) — sudo raylink user list"
+    _ok "Users: ${n_users} (${n_inactive} disabled, expired or over quota) — sudo raylink user list"
   fi
   if is_true "${ENABLE_TRAFFIC_STATS:-true}"; then
     if systemctl is-active --quiet "${TRAFFIC_TIMER_NAME}"; then _ok "Traffic accounting timer active (${TRAFFIC_TIMER_NAME})"

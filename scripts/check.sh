@@ -160,6 +160,32 @@ if command -v envsubst >/dev/null 2>&1 && [ -n "${PYTHON}" ]; then
         && grep -qF '~^/sub/alicetoken0123456789abcdef(/|$) "upload=5; download=5";' "${SUB_USERINFO_FILE}"
       report $? "traffic map: total only for users with a quota"
 
+      # Expiry and notes.
+      now="$(date +%s)"
+      [ "$(_users_parse_expiry never)" = 0 ] \
+        && [ "$(_users_parse_expiry 7d)" -ge $((now + 604800)) ] && [ "$(_users_parse_expiry 7d)" -le $((now + 604802)) ] \
+        && [ "$(_users_parse_expiry 12h)" -ge $((now + 43200)) ] \
+        && [ "$(_users_parse_expiry +1d $((now + 86400)))" -ge $((now + 172800)) ] \
+        && [ "$(_users_parse_expiry +1d $((now - 999)))" -le $((now + 86402)) ] \
+        && [ "$(_users_parse_expiry 2027-01-31)" = "$(date -d '2027-02-01' +%s)" ] \
+        && ! _users_parse_expiry 30x >/dev/null 2>&1 && ! _users_parse_expiry 2027-13-45 >/dev/null 2>&1 \
+        && [ "$(_users_fmt_time "$(date -d '2027-02-01' +%s)")" = "2027-01-31 23:59" ]
+      report $? "expiry parsing: never / 7d / 12h / +1d extends / dates / invalid"
+      _users_update '.users.alice.expires = $e | .users.alice.note = "室友的手机 phone"' --argjson e $((now - 60))
+      users_get alice && [ "${U_STATUS}" = expired ] && [ "${U_EXPIRES}" = $((now - 60)) ]
+      report $? "past expiry makes a user expired"
+      render_exit_xray_config "${tmp}" \
+        && [ "$(jq -r '.inbounds[0].settings.clients[].email' "${tmp}" | tr '\n' ' ')" = "main@raylink " ]
+      report $? "expired users are left out of Xray"
+      write_users_userinfo_map
+      grep -qF "~^/sub/alicetoken0123456789abcdef(/|\$) \"upload=5; download=5; expire=$((now - 60))\";" "${SUB_USERINFO_FILE}"
+      report $? "traffic map carries expire= for users with an expiry"
+      _users_update '.users.alice.expires = 0'
+      [ "$(_users_clean_note "$(printf ' Bob\tphone\nline2 ')")" = "Bob phone line2" ] \
+        && [ "$(_users_clean_note "$(printf '%070d' 0)" | wc -c | tr -d ' ')" = 64 ] \
+        && users_get alice && [ "${U_STATUS}" = active ] && [ "${U_NOTE}" = "室友的手机 phone" ]
+      report $? "notes are cleaned to one line of 64 chars; expiry removable"
+
       _users_update '.reset_day = 1 | .last_reset = "2000-01"'
       _users_monthly_reset >/dev/null
       [ "$(jq -r '.bob.up + .bob.down' "${USAGE_FILE}")" = 0 ] && [ "$(jq -r '.last_reset' "${USERS_FILE}")" = "$(date +%Y-%m)" ]

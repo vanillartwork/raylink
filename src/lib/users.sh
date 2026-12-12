@@ -13,16 +13,20 @@
 #   ${USERS_FILE}  declared state, changed only by install and `raylink user`:
 #     { "version": 1, "primary": "main", "reset_day": 0, "last_reset": "",
 #       "users": { "main": { "uuid": "...", "token": "...", "enabled": true,
-#                            "quota": 0, "created": 1765000000 } } }
+#                            "quota": 0, "expires": 0, "note": "",
+#                            "created": 1765000000 } } }
 #     reset_day:  monthly counter reset day (1-28), 0 = never
 #     last_reset: YYYY-MM of the last monthly reset
 #     quota:      bytes, 0 = unlimited
+#     expires:    unix time the user stops working, 0 = never
+#     note:       free text for the admin ("Bob's phone"), never sent to clients
 #   ${USAGE_FILE}  traffic counters, rewritten by the traffic timer:
 #     { "main": { "up": 0, "down": 0 } }
 #
 # A user's status is derived, never stored:
 #   active      the primary user, or enabled and under quota
 #   disabled    turned off by hand (`raylink user disable`)
+#   expired     past the expiry time (back to active once it is extended)
 #   over_quota  quota reached (back to active once the quota is raised or the
 #               counters are reset)
 #
@@ -73,25 +77,29 @@ _usage_update() {
 }
 
 # One tab-separated row per user, primary first:
-#   name  uuid  token  status  quota  up  down  is_primary
-# Every field is non-empty (bash `read` collapses consecutive tabs).
+#   name  uuid  token  status  quota  up  down  is_primary  expires  note
+# Every field is non-empty (bash `read` collapses consecutive tabs); an
+# empty note is "-".
 users_table() {
   _users_store_exists || return 0
   local usage='{}'
   if [ -s "${USAGE_FILE:-}" ]; then
     usage="$(cat "${USAGE_FILE}")"
   fi
-  jq -r --argjson u "${usage}" '
+  jq -r --argjson u "${usage}" --argjson now "$(date +%s)" '
     .primary as $p
     | (.users | to_entries) as $all
     | ([$all[] | select(.key == $p)] + [$all[] | select(.key != $p)])[]
     | .key as $n | .value as $v
     | ($u[$n].up // 0) as $up | ($u[$n].down // 0) as $down
+    | ($v.expires // 0) as $exp
     | (if $n == $p then "active"
        elif ($v.enabled | not) then "disabled"
+       elif ($exp > 0 and $exp <= $now) then "expired"
        elif (($v.quota // 0) > 0 and ($up + $down) >= $v.quota) then "over_quota"
        else "active" end) as $st
-    | [$n, $v.uuid, $v.token, $st, ($v.quota // 0), $up, $down, (if $n == $p then 1 else 0 end)]
+    | [$n, $v.uuid, $v.token, $st, ($v.quota // 0), $up, $down, (if $n == $p then 1 else 0 end),
+       $exp, (if ($v.note // "") == "" then "-" else $v.note end)]
     | map(tostring) | @tsv
   ' "${USERS_FILE}"
 }
@@ -101,12 +109,15 @@ users_primary_name() {
   jq -r '.primary' "${USERS_FILE}"
 }
 
-# users_get NAME: sets U_NAME U_UUID U_TOKEN U_STATUS U_QUOTA U_UP U_DOWN U_PRIMARY.
+# users_get NAME: sets U_NAME U_UUID U_TOKEN U_STATUS U_QUOTA U_UP U_DOWN
+# U_PRIMARY U_EXPIRES U_NOTE.
 users_get() {
   local line
   line="$(users_table | awk -F'\t' -v n="$1" '$1 == n { print; exit }')"
   [ -n "${line}" ] || return 1
-  IFS=$'\t' read -r U_NAME U_UUID U_TOKEN U_STATUS U_QUOTA U_UP U_DOWN U_PRIMARY <<< "${line}"
+  IFS=$'\t' read -r U_NAME U_UUID U_TOKEN U_STATUS U_QUOTA U_UP U_DOWN U_PRIMARY U_EXPIRES U_NOTE <<< "${line}"
+  [ "${U_NOTE}" = "-" ] && U_NOTE=""
+  return 0
 }
 
 # users_field NAME FIELD: one stored field (uuid, token, enabled, quota).
@@ -248,6 +259,65 @@ _users_parse_size() {
   }'
 }
 
+# _users_parse_expiry WHEN [CURRENT]: print the expiry as unix time (0 = never).
+#   never | 0         no expiry
+#   30d | 12h | 2w    that long from now
+#   +30d              that long after CURRENT (or now, if CURRENT is never or
+#                     already past): extends an existing expiry
+#   2027-01-31        valid through that day (server local time)
+_users_parse_expiry() {
+  local when="$1" current="${2:-0}" now n unit base secs
+  now="$(date +%s)"
+  case "${when}" in
+    never|0|none|off) echo 0; return 0 ;;
+  esac
+  if printf '%s' "${when}" | grep -Eq '^\+?[0-9]+[hdw]$'; then
+    n="${when//[!0-9]/}"
+    unit="${when: -1}"
+    case "${unit}" in
+      h) secs=$((n * 3600)) ;;
+      d) secs=$((n * 86400)) ;;
+      w) secs=$((n * 604800)) ;;
+    esac
+    base="${now}"
+    if [ "${when:0:1}" = "+" ] && [ "${current}" -gt "${now}" ] 2>/dev/null; then
+      base="${current}"
+    fi
+    echo $((base + secs))
+    return 0
+  fi
+  if printf '%s' "${when}" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'; then
+    # Through the end of that day: midnight at the start of the next one.
+    date -d "${when} +1 day" +%s 2>/dev/null && return 0
+  fi
+  return 1
+}
+
+# Unix time -> "2027-01-31 23:59" (server local time); 0 -> "never".
+_users_fmt_time() {
+  if [ "${1:-0}" = 0 ]; then
+    echo never
+  else
+    date -d "@$(( $1 - 60 ))" '+%Y-%m-%d %H:%M'
+  fi
+}
+
+# "in 3d 4h" / "expired 2d ago" for an expiry time.
+_users_fmt_remaining() {
+  local diff=$(( ${1:-0} - $(date +%s) )) abs d h
+  [ "${1:-0}" = 0 ] && { echo ""; return 0; }
+  abs=${diff#-}
+  d=$((abs / 86400)); h=$(((abs % 86400) / 3600))
+  if [ "${diff}" -gt 0 ]; then echo "in ${d}d ${h}h"; else echo "expired ${d}d ${h}h ago"; fi
+}
+
+# Notes are one line of admin-only text: no tabs or newlines, at most 64 chars.
+_users_clean_note() {
+  local note
+  note="$(printf '%s' "$1" | tr '\t\r\n' '   ' | sed 's/^ *//; s/ *$//')"
+  printf '%s' "${note:0:64}"
+}
+
 _users_fmt_bytes() {
   awk -v b="${1:-0}" 'BEGIN {
     split("B KiB MiB GiB TiB PiB", u, " ")
@@ -376,25 +446,25 @@ users_render_outputs() {
 }
 
 # nginx map: subscription path -> "subscription-userinfo" header value, so
-# clients show used (and total, when there is a quota) traffic. Sets
+# clients show used traffic, the total when there is a quota, and the expiry
+# date when there is one. Sets
 # USERS_USERINFO_CHANGED=true when the file content changed.
 write_users_userinfo_map() {
   USERS_USERINFO_CHANGED=false
   is_true "${ENABLE_SUBSCRIPTION:-false}" || return 0
-  local tmp name token quota up down
+  local tmp name token quota up down expires value
   tmp="$(mktemp)"
   {
     echo "# Managed by RayLink: per-user traffic for the subscription-userinfo header."
     echo "map \$uri \$${SUB_LIMIT_ZONE}_userinfo {"
     echo '    default "";'
-    while IFS=$'\t' read -r name _ token _ quota up down _; do
+    while IFS=$'\t' read -r name _ token _ quota up down _ expires _; do
       [ -n "${name}" ] || continue
       validate_subscription_token "${token}" || continue
-      if [ "${quota}" -gt 0 ] 2>/dev/null; then
-        printf '    ~^/sub/%s(/|$) "upload=%s; download=%s; total=%s";\n' "${token}" "${up}" "${down}" "${quota}"
-      else
-        printf '    ~^/sub/%s(/|$) "upload=%s; download=%s";\n' "${token}" "${up}" "${down}"
-      fi
+      value="upload=${up}; download=${down}"
+      [ "${quota}" -gt 0 ] 2>/dev/null && value+="; total=${quota}"
+      [ "${expires}" -gt 0 ] 2>/dev/null && value+="; expire=${expires}"
+      printf '    ~^/sub/%s(/|$) "%s";\n' "${token}" "${value}"
     done <<< "$(users_table)"
     echo "}"
   } > "${tmp}"
@@ -455,7 +525,7 @@ _users_restart_xray() {
 # running Xray: users added, removed or re-keyed go through the API, so
 # nobody else is disconnected (a removed user's open connections end on
 # their own). A restart is used when it must end open connections (quota
-# reached, --disconnect), when something other than the user list changed,
+# reached, expired, --disconnect), when something other than the user list changed,
 # or when the API is unavailable.
 _users_reconcile_xray() {
   local force_restart="$1" new out old_clients new_clients line email name reason=""
@@ -500,9 +570,11 @@ _users_reconcile_xray() {
   else
     for email in "${removed[@]}"; do
       name="${email%@raylink}"
-      if users_get "${name}" && [ "${U_STATUS}" = over_quota ]; then
-        reason="quota reached: ${name}"
-        break
+      if users_get "${name}"; then
+        case "${U_STATUS}" in
+          over_quota) reason="quota reached: ${name}"; break ;;
+          expired)    reason="expired: ${name}"; break ;;
+        esac
       fi
     done
   fi
@@ -564,20 +636,26 @@ users_usage() {
   cat <<USAGE
 Usage: sudo raylink user <command> [args]
 
-  list                       All users, status and traffic (default)
-  show NAME                  A user's subscription / VLESS links and traffic
-  add NAME [--quota SIZE]    Add a user with their own UUID and link
+  list                       All users: status, traffic, expiry, note (default)
+  show NAME                  A user's subscription / VLESS links and details
+  add NAME [--quota SIZE] [--expire WHEN] [--note TEXT]
+                             Add a user with their own UUID and link
   del NAME                   Delete a user (their link stops working)
   rotate NAME [--disconnect] New UUID and link for NAME; the old ones stop working
   primary NAME               Make NAME the primary user (whose links the node shows)
   quota NAME SIZE|0          Set a traffic quota (e.g. 100G, 1.5T; 0 = unlimited)
+  expire NAME WHEN|never     Set when the user stops working (see WHEN below)
+  note NAME [TEXT]           Set a note shown in list (no TEXT clears it)
   reset NAME|--all           Zero traffic counters
   disable NAME / enable NAME Turn a user off / back on
   reset-day DAY|0            Reset all counters monthly on DAY (1-28); 0 = never
   sync                       Collect traffic and apply quotas (run by a timer)
 
-SIZE uses binary units: K, M, G, T (e.g. 500M, 100G). The primary user has
-no quota and cannot be disabled or deleted; make another user primary first.
+SIZE uses binary units: K, M, G, T (e.g. 500M, 100G).
+WHEN is 7d / 12h / 2w from now, +30d to extend the current expiry, or a date
+(2027-01-31 = valid through that day, server time); never removes it.
+The primary user has no quota or expiry and cannot be disabled or deleted;
+make another user primary first.
 USAGE
 }
 
@@ -600,6 +678,7 @@ _users_status_text() {
     active) echo "active" ;;
     disabled) echo "disabled" ;;
     over_quota) echo "over quota" ;;
+    expired) echo "expired" ;;
     *) echo "$1" ;;
   esac
 }
@@ -619,14 +698,17 @@ users_print_links() {
 
 users_cmd_list() {
   _users_collect_stats
-  printf '%-20s %-8s %-12s %s\n' NAME ROLE STATUS "USED / QUOTA"
-  local name uuid token status quota up down primary quota_s
-  while IFS=$'\t' read -r name uuid token status quota up down primary; do
+  printf '%-16s %-8s %-11s %-24s %-17s %s\n' NAME ROLE STATUS "USED / QUOTA" EXPIRES NOTE
+  local name uuid token status quota up down primary expires note quota_s exp_s
+  while IFS=$'\t' read -r name uuid token status quota up down primary expires note; do
     [ -n "${name}" ] || continue
     if [ "${quota}" = 0 ]; then quota_s=unlimited; else quota_s="$(_users_fmt_bytes "${quota}")"; fi
-    printf '%-20s %-8s %-12s %s / %s\n' "${name}" "$( [ "${primary}" = 1 ] && echo primary || echo user)" \
+    if [ "${expires}" = 0 ]; then exp_s=-; else exp_s="$(_users_fmt_time "${expires}")"; fi
+    [ "${note}" = "-" ] && note=""
+    printf '%-16s %-8s %-11s %-24s %-17s %s\n' "${name}" "$( [ "${primary}" = 1 ] && echo primary || echo user)" \
       "$(_users_status_text "${status}")" \
-      "$(_users_fmt_bytes "$(awk -v a="${up}" -v b="${down}" 'BEGIN { printf "%.0f", a + b }')")" "${quota_s}"
+      "$(_users_fmt_bytes "$(awk -v a="${up}" -v b="${down}" 'BEGIN { printf "%.0f", a + b }')") / ${quota_s}" \
+      "${exp_s}" "${note}"
   done <<< "$(users_table)"
 }
 
@@ -637,22 +719,34 @@ users_cmd_show() {
   _users_load_runtime
   _users_require "$1"
   echo "User:      ${U_NAME}$( [ "${U_PRIMARY}" = 1 ] && echo ' (primary)')"
+  [ -n "${U_NOTE}" ] && echo "Note:      ${U_NOTE}"
   echo "Status:    $(_users_status_text "${U_STATUS}")"
   echo "Upload:    $(_users_fmt_bytes "${U_UP}")"
   echo "Download:  $(_users_fmt_bytes "${U_DOWN}")"
   if [ "${U_QUOTA}" = 0 ]; then echo "Quota:     unlimited"; else echo "Quota:     $(_users_fmt_bytes "${U_QUOTA}")"; fi
+  if [ "${U_EXPIRES}" = 0 ]; then
+    echo "Expires:   never"
+  else
+    echo "Expires:   $(_users_fmt_time "${U_EXPIRES}") ($(_users_fmt_remaining "${U_EXPIRES}"))"
+  fi
   echo ""
   users_print_links "$1"
 }
 
 users_cmd_add() {
-  local name="${1:-}" quota=0
+  local name="${1:-}" quota=0 expires=0 note=""
   [ -n "${name}" ] || { users_usage >&2; exit 1; }
   shift
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --quota)
         quota="$(_users_parse_size "${2:-}")" || { echo "Error: invalid size: ${2:-}" >&2; exit 1; }
+        shift 2 ;;
+      --expire|--expires)
+        expires="$(_users_parse_expiry "${2:-}")" || { echo "Error: invalid expiry: ${2:-} (e.g. 30d, 2027-01-31, never)" >&2; exit 1; }
+        shift 2 ;;
+      --note)
+        note="$(_users_clean_note "${2:-}")"
         shift 2 ;;
       *) echo "Error: unknown option: $1" >&2; exit 1 ;;
     esac
@@ -666,14 +760,15 @@ users_cmd_add() {
     exit 1
   fi
   _users_new_credentials "${name}"
-  _users_update '.users[$n] = { uuid: $u, token: $t, enabled: true, quota: $q, created: $now }' \
-    --arg n "${name}" --arg u "${NEW_UUID}" --arg t "${NEW_TOKEN}" \
-    --argjson q "${quota}" --argjson now "$(date +%s)"
+  _users_update '.users[$n] = { uuid: $u, token: $t, enabled: true, quota: $q,
+                                expires: $e, note: $note, created: $now }' \
+    --arg n "${name}" --arg u "${NEW_UUID}" --arg t "${NEW_TOKEN}" --arg note "${note}" \
+    --argjson q "${quota}" --argjson e "${expires}" --argjson now "$(date +%s)"
   _usage_update '.[$n] = { up: 0, down: 0 }' --arg n "${name}"
 
   users_reconcile
   echo ""
-  echo "Added user ${name}$( [ "${quota}" != 0 ] && printf ' (quota %s)' "$(_users_fmt_bytes "${quota}")")."
+  echo "Added user ${name}$( [ "${quota}" != 0 ] && printf ', quota %s' "$(_users_fmt_bytes "${quota}")")$( [ "${expires}" != 0 ] && printf ', expires %s' "$(_users_fmt_time "${expires}")")."
   users_print_links "${name}"
 }
 
@@ -697,7 +792,7 @@ users_cmd_primary() {
   local old
   old="$(users_primary_name)"
   # The primary user is never limited.
-  _users_update '.primary = $n | .users[$n].enabled = true | .users[$n].quota = 0' --arg n "$1"
+  _users_update '.primary = $n | .users[$n].enabled = true | .users[$n].quota = 0 | .users[$n].expires = 0' --arg n "$1"
   users_reconcile
   echo ""
   echo "Primary user is now $1 (${old} is a regular user and keeps its own link)."
@@ -751,6 +846,33 @@ users_cmd_quota() {
   if [ "${bytes}" = 0 ]; then echo "Quota for $1: unlimited."; else echo "Quota for $1: $(_users_fmt_bytes "${bytes}")."; fi
 }
 
+users_cmd_expire() {
+  [ -n "${1:-}" ] && [ -n "${2:-}" ] || { users_usage >&2; exit 1; }
+  _users_require "$1"
+  _users_not_primary "it never expires"
+  local ts
+  ts="$(_users_parse_expiry "$2" "${U_EXPIRES}")" \
+    || { echo "Error: invalid expiry: $2 (e.g. 30d, +30d, 2027-01-31, never)" >&2; exit 1; }
+  _users_update '.users[$n].expires = $e' --arg n "$1" --argjson e "${ts}"
+  users_reconcile
+  if [ "${ts}" = 0 ]; then
+    echo "$1 never expires."
+  else
+    echo "$1 expires $(_users_fmt_time "${ts}") ($(_users_fmt_remaining "${ts}"))."
+  fi
+}
+
+users_cmd_note() {
+  [ -n "${1:-}" ] || { users_usage >&2; exit 1; }
+  _users_require "$1"
+  local name="$1" note
+  shift
+  note="$(_users_clean_note "$*")"
+  # Admin-only text: nothing client-facing changes, so no reconcile.
+  _users_update '.users[$n].note = $t' --arg n "${name}" --arg t "${note}"
+  if [ -n "${note}" ]; then echo "Note for ${name}: ${note}"; else echo "Note for ${name} cleared."; fi
+}
+
 users_cmd_reset() {
   [ -n "${1:-}" ] || { users_usage >&2; exit 1; }
   _users_collect_stats
@@ -774,9 +896,15 @@ users_cmd_enable() {
   _users_update '.users[$n].enabled = true' --arg n "$1"
   users_reconcile
   echo "Enabled user $1."
-  if users_get "$1" && [ "${U_STATUS}" = over_quota ]; then
-    echo "Note: $1 is over quota, so they still cannot connect. Raise the quota"
-    echo "(raylink user quota) or reset the counters (raylink user reset)."
+  if users_get "$1"; then
+    case "${U_STATUS}" in
+      over_quota)
+        echo "Note: $1 is over quota, so they still cannot connect. Raise the quota"
+        echo "(raylink user quota) or reset the counters (raylink user reset)." ;;
+      expired)
+        echo "Note: $1 has expired, so they still cannot connect. Extend it with"
+        echo "raylink user expire $1 +30d (or a date, or never)." ;;
+    esac
   fi
 }
 
@@ -855,6 +983,8 @@ run_user_command() {
     primary|set-primary)    users_cmd_primary "$@" ;;
     rotate)                 users_cmd_rotate "$@" ;;
     quota)                  users_cmd_quota "$@" ;;
+    expire|expires)         users_cmd_expire "$@" ;;
+    note)                   users_cmd_note "$@" ;;
     reset)                  users_cmd_reset "$@" ;;
     enable)                 users_cmd_enable "$@" ;;
     disable)                users_cmd_disable "$@" ;;
