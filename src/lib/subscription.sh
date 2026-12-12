@@ -200,7 +200,10 @@ _apply_subscription_site() {
   fi
 
   systemctl enable nginx >/dev/null 2>&1 || true
-  if [ "${nginx_site_changed}" = "true" ] || [ "${nginx_link_changed}" = "true" ] || ! systemctl is-active --quiet nginx; then
+  # The per-user traffic map is an included file: a new or rotated token
+  # changes it without changing the site file itself.
+  if [ "${nginx_site_changed}" = "true" ] || [ "${nginx_link_changed}" = "true" ] \
+     || [ "${USERS_USERINFO_CHANGED:-false}" = "true" ] || ! systemctl is-active --quiet nginx; then
     nginx -t
     if systemctl is-active --quiet nginx; then
       systemctl reload nginx

@@ -340,6 +340,18 @@ _users_load_runtime() {
     _load_saved_upstream
     _apply_upstream_defaults
   fi
+  # User commands and the traffic timer do not re-detect the public IP, so
+  # an unpinned LISTEN_ADDRESS would fall back to 0.0.0.0 and take an
+  # IPv6-only node offline. Keep the address the live config listens on
+  # (install / the health check chose it from the detected address family).
+  local live_listen=""
+  if [ -r "${XRAY_CONFIG}" ] && command -v jq >/dev/null 2>&1; then
+    live_listen="$(jq -r --arg t "${XRAY_INBOUND_TAG}" \
+      '.inbounds[]? | select(.tag == $t) | .listen // empty' "${XRAY_CONFIG}" 2>/dev/null || true)"
+  fi
+  if [ -n "${live_listen}" ]; then
+    LISTEN_ADDRESS="${live_listen}"
+  fi
 }
 
 # Rewrite the Xray config with the current user set and restart Xray.
@@ -742,6 +754,16 @@ run_user_command() {
   require_root
   if [ ! -f "${REALITY_ENV_FILE}" ]; then
     echo "Error: no ${NODE_ROLE:-node} installed here (${REALITY_ENV_FILE} missing)." >&2
+    exit 1
+  fi
+  # User changes re-render the Xray config from the saved node settings.
+  # Nodes installed before that file was always written (health check timer
+  # disabled) do not have it; rendering from defaults would reset a custom
+  # PORT, TFO, node name... So require one re-run first.
+  if [ ! -f "${HEALTHCHECK_ENV_FILE}" ]; then
+    echo "Error: saved node settings not found (${HEALTHCHECK_ENV_FILE})." >&2
+    echo "Re-run the installer once to save them (your settings and links are kept):" >&2
+    echo "  sudo raylink ${RAYLINK_COMMAND:-exit}   (with the same environment variables as before)" >&2
     exit 1
   fi
   UUID="$(load_kv_file_var "${REALITY_ENV_FILE}" UUID)"
