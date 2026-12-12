@@ -43,7 +43,15 @@ echo ""
 echo "== template render dry-run =="
 # Git Bash would rewrite "/CN=..." in openssl -subj into a Windows path.
 export MSYS2_ARG_CONV_EXCL="/CN="
-PYTHON="$(command -v python3 || command -v python || true)"
+# First interpreter that actually runs (on Windows, "python3" can be a Store
+# stub that exits with an error).
+PYTHON=""
+for _py in python3 python; do
+  if command -v "${_py}" >/dev/null 2>&1 && "${_py}" -c 'import json' >/dev/null 2>&1; then
+    PYTHON="$(command -v "${_py}")"
+    break
+  fi
+done
 if command -v envsubst >/dev/null 2>&1 && [ -n "${PYTHON}" ]; then
   # Run in a subshell so the sourced libraries and sample values stay local.
   # The real render functions are used (not hand-copied variable lists) so a
