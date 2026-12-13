@@ -108,6 +108,20 @@ if command -v envsubst >/dev/null 2>&1 && [ -n "${PYTHON}" ]; then
     done
     ENABLE_TRAFFIC_STATS=true ENABLE_XRAY_METRICS=false
 
+    # Valid JSON is not enough: Xray rejects some values (e.g. an IPv4-mapped
+    # IPv6 range in routing). With a real xray binary around, ask it.
+    XRAY_FOR_CHECK="$(command -v xray || ls /usr/local/bin/xray 2>/dev/null || true)"
+    if [ -n "${XRAY_FOR_CHECK}" ]; then
+      xcfg="$(mktemp /tmp/raylink-check.XXXXXX.json)"   # Xray needs the .json suffix
+      render_exit_xray_config "${xcfg}" && "${XRAY_FOR_CHECK}" run -test -config "${xcfg}" >/dev/null 2>&1
+      report $? "exit xray config accepted by $("${XRAY_FOR_CHECK}" version | awk 'NR==1 {print $1, $2}')"
+      render_relay_xray_config "${xcfg}" && "${XRAY_FOR_CHECK}" run -test -config "${xcfg}" >/dev/null 2>&1
+      report $? "relay xray config accepted by xray"
+      rm -f "${xcfg}"
+    else
+      echo "  xray not installed; skipping xray run -test of the generated configs."
+    fi
+
     # ---- users: JSON store, derived status, Xray clients, per-user files ----
     if command -v jq >/dev/null 2>&1; then
       users_tmp="$(mktemp -d)"
@@ -172,7 +186,7 @@ if command -v envsubst >/dev/null 2>&1 && [ -n "${PYTHON}" ]; then
         && grep -qF "shadowrocket://add/sub://$(printf '%s' 'https://203.0.113.10:8080/sub/bobtoken0123456789abcdefgh' | base64_one_line)" "${page}" \
         && grep -qF 'Over quota' "${page}" \
         && ! grep -qiE '<(script|link|img|iframe)[^>]+(src|href)=' "${page}" \
-        && ! grep -q '<svg' "${page}"
+        && { command -v qrencode >/dev/null 2>&1 || ! grep -q '<svg' "${page}"; }
       report $? "import page: link, deep links, status; no external resources; no QR without qrencode"
       NODE_NAME='<b>Bob & "Co"</b>' users_render_outputs
       grep -qF '<title>&lt;b&gt;Bob &amp; &quot;Co&quot;&lt;/b&gt;</title>' "${page}" && ! grep -qF '<b>Bob' "${page}"
@@ -286,7 +300,7 @@ if command -v envsubst >/dev/null 2>&1 && [ -n "${PYTHON}" ]; then
       && ! grep -qF "Bob's" "${tmp}"
     report $? "nginx profile-title / filename* headers carry an escaped NODE_NAME"
     grep -qF 'rewrite "^(/sub/[A-Za-z0-9_-]{24,128})/+$" $1 last;' "${tmp}" \
-      && grep -qF 'error_page 403 404 497 = @raylink_drop;' "${tmp}" \
+      && grep -qF 'error_page 403 404 497 503 = @raylink_drop;' "${tmp}" \
       && ! grep -q 'return 404' "${tmp}"
     report $? "nginx accepts a trailing slash and silently drops probes"
 

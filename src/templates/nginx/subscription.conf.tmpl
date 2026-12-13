@@ -37,10 +37,10 @@ ${NGINX_TLS_BLOCK}    server_name _;
     # nginx access logs. Errors are still logged to the default error_log.
     access_log off;
 
-    # Probes get nothing back: wrong paths, denied files and plain-HTTP
-    # requests to the HTTPS port (497) close the connection without any
-    # nginx page.
-    error_page 403 404 497 = @raylink_drop;
+    # Probes get nothing back: wrong paths, denied files, plain-HTTP
+    # requests to the HTTPS port (497) and rate-limited requests (503) close
+    # the connection without any nginx page.
+    error_page 403 404 497 503 = @raylink_drop;
     location @raylink_drop {
         return 444;
     }

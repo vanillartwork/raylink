@@ -551,12 +551,14 @@ _users_reconcile_xray() {
   local force_restart="$1" new out old_clients new_clients line email name reason=""
   local -a removed=() added=()
   validate_reality_inputs
-  new="$(mktemp)"
+  # Xray picks the config format from the file extension: keep ".json".
+  new="$(mktemp /tmp/raylink-xray.XXXXXX.json)"
   "${XRAY_CONFIG_RENDERER:-render_exit_xray_config}" "${new}"
   if ! out="$("${XRAY_BIN}" run -test -config "${new}" 2>&1)"; then
     printf '%s\n' "${out}" >&2
     rm -f "${new}"
-    echo "Error: the generated Xray config failed validation; nothing was changed." >&2
+    echo "Error: the generated Xray config failed validation, so Xray was left as it is." >&2
+    echo "The user change itself is saved; once the problem is fixed, apply it with: sudo raylink user sync" >&2
     exit 1
   fi
 

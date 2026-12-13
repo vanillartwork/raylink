@@ -196,12 +196,18 @@ prepare_subscription_tls() {
     "    server_tokens off;" \
     "    access_log off;" \
     "" \
+    "    # Unknown challenge files and everything else: close the connection" \
+    "    # without an nginx page." \
+    "    error_page 403 404 = @raylink_acme_drop;" \
+    "    location @raylink_acme_drop {" \
+    "        return 444;" \
+    "    }" \
+    "" \
     "    location ^~ /.well-known/acme-challenge/ {" \
     "        root ${ACME_WEBROOT};" \
     "        default_type text/plain;" \
     "    }" \
     "" \
-    "    # Anything else: close the connection without a response page." \
     "    location / {" \
     "        return 444;" \
     "    }" \
@@ -264,7 +270,12 @@ ensure_subscription_certificate() {
 
   echo "Requesting a Let's Encrypt certificate for ${ident} (http-01 on port 80)..."
   local rc=0
-  _acme_sh "${issue_args[@]}" || rc=$?
+  # acme.sh also prints the whole certificate; keep the log, drop the PEM.
+  local acme_log
+  acme_log="$(mktemp)"
+  _acme_sh "${issue_args[@]}" > "${acme_log}" 2>&1 || rc=$?
+  sed '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/d' "${acme_log}"
+  rm -f "${acme_log}"
   # acme.sh exits 2 when the certificate exists and is not due: that is fine.
   if [ "${rc}" -ne 0 ] && [ "${rc}" -ne 2 ]; then
     echo "Certificate issuance for ${ident} failed (acme.sh exit ${rc})." >&2
